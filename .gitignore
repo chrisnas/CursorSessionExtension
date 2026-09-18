@@ -1,6 +1,7 @@
 node_modules/
 dist/
 *.vsix
+resources/*.exe
 .vitest/
 coverage/
 tmp-*.mjs
