@@ -10,8 +10,10 @@ import { planActivitiesFromTool } from './plans';
 import {
   asArray,
   asString,
+  errorMessage,
   firstString,
   firstValue,
+  isMissingPath,
   isRecord,
   maximum,
   minimum,
@@ -215,7 +217,7 @@ export class TranscriptCatalogReader {
     try {
       projects = await readdir(this.projectsRoot, { withFileTypes: true });
     } catch (error) {
-      if (isMissing(error)) {
+      if (isMissingPath(error)) {
         return { sources: [], complete: true };
       }
       warnings.push(
@@ -278,7 +280,7 @@ export class TranscriptCatalogReader {
             withFileTypes: true
           });
         } catch (error) {
-          if (!isMissing(error)) {
+          if (!isMissingPath(error)) {
             warnings.push(
               `Could not enumerate transcript directory '${directoryPath}': ${errorMessage(error)}`
             );
@@ -313,7 +315,7 @@ export class TranscriptCatalogReader {
             withFileTypes: true
           });
         } catch (error) {
-          if (!isMissing(error)) {
+          if (!isMissingPath(error)) {
             warnings.push(
               `Could not enumerate subagent transcripts '${subagentsPath}': ${errorMessage(error)}`
             );
@@ -727,17 +729,6 @@ function compareSessions(left: SessionInfo, right: SessionInfo): number {
       sensitivity: 'base'
     })
   );
-}
-
-function isMissing(error: unknown): boolean {
-  return (
-    isRecord(error) &&
-    (error['code'] === 'ENOENT' || error['code'] === 'ENOTDIR')
-  );
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 export function timestampFromUnknown(value: unknown): number | undefined {

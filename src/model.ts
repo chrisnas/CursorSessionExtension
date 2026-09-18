@@ -115,8 +115,7 @@ export interface MachineStatus {
   observedAt: number;
   cursorRunning: boolean;
   reportedWindowCount?: number;
-  probe: 'cursor-status' | 'process' | 'unavailable';
-  cursorVersion?: string;
+  probe: 'native-window-list' | 'unavailable';
   warning?: string;
 }
 

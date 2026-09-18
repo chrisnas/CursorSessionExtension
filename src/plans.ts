@@ -14,7 +14,9 @@ import {
   asArray,
   asString,
   contentHash,
+  errorMessage,
   firstString,
+  isMissingPath,
   isRecord,
   normalizeLine,
   normalizeNewlines,
@@ -142,12 +144,12 @@ export class PlanScanner {
     try {
       entries = await readdir(this.plansRoot, { withFileTypes: true });
     } catch (error) {
-      if (isMissing(error)) {
+      if (isMissingPath(error)) {
         return { items: [], warnings, complete: true };
       }
       return {
         items: [],
-        warnings: [`Could not enumerate Cursor plans: ${message(error)}`],
+        warnings: [`Could not enumerate Cursor plans: ${errorMessage(error)}`],
         complete: false
       };
     }
@@ -233,7 +235,7 @@ export class PlanScanner {
         plans.push(plan);
       } catch (error) {
         warnings.push(
-          `Could not read Cursor plan '${planPath}': ${message(error)}`
+          `Could not read Cursor plan '${planPath}': ${errorMessage(error)}`
         );
         const cached = this.cache.get(pathKey(planPath));
         if (cached !== undefined) {
@@ -581,17 +583,6 @@ function pathKey(value: string): string {
   } catch {
     return value.toLocaleUpperCase();
   }
-}
-
-function isMissing(error: unknown): boolean {
-  return (
-    isRecord(error) &&
-    (error['code'] === 'ENOENT' || error['code'] === 'ENOTDIR')
-  );
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 export function timestampFromPlanInput(value: unknown): number | undefined {

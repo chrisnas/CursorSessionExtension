@@ -342,7 +342,7 @@ export function resolveSessionStatus(
     instance => instance.composerDetectionAvailable
   );
   const exactMachineCount =
-    machineStatus?.probe === 'cursor-status' &&
+    machineStatus?.probe === 'native-window-list' &&
     machineStatus.reportedWindowCount !== undefined &&
     Date.now() - machineStatus.observedAt <= 90_000;
   const everyWorkspaceWindowDetectable =

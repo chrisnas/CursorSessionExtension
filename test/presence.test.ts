@@ -111,7 +111,7 @@ describe('presence projection', () => {
     expect(status.lifecycle).toBe('closed');
   });
 
-  it('does not infer closed from a process-only fallback', () => {
+  it('does not infer closed from an inconclusive probe', () => {
     const instances = [presence('current', undefined, true)];
     const status = resolveSessionStatus(
       session('session-1'),
@@ -120,8 +120,8 @@ describe('presence projection', () => {
       {
         schemaVersion: 1,
         observedAt: Date.now(),
-        cursorRunning: true,
-        probe: 'process'
+        cursorRunning: false,
+        probe: 'unavailable'
       }
     );
 
@@ -173,6 +173,6 @@ function machineStatus(windowCount: number): MachineStatus {
     observedAt: Date.now(),
     cursorRunning: true,
     reportedWindowCount: windowCount,
-    probe: 'cursor-status'
+    probe: 'native-window-list'
   };
 }

@@ -5,6 +5,7 @@ import type { WindowFocusOutcome } from './model';
 import {
   asString,
   delay,
+  errorMessage,
   isRecord
 } from './util';
 import type { WorkspaceInfo } from './model';
@@ -217,6 +218,29 @@ export class WindowsNativeFocus {
       },
       true
     );
+  }
+
+  // Enumerates every visible Cursor.exe main window on the machine (titles
+  // ending in " - Cursor"). Used to count untracked Cursor windows without
+  // shelling out to `cursor --status`. Returns undefined when the native helper
+  // is unavailable so callers can report an inconclusive probe.
+  public async listCursorWindows(): Promise<
+    readonly ListedCursorWindow[] | undefined
+  > {
+    if (this.usesPackagedHelper) {
+      try {
+        await access(this.helperPath);
+      } catch {
+        return undefined;
+      }
+    }
+    let response: NativeWindowHelperResponse;
+    try {
+      response = await this.execute('list');
+    } catch {
+      return undefined;
+    }
+    return response.ok ? response.windows ?? [] : undefined;
   }
 
   private async focusResolvedHandle(
@@ -586,9 +610,5 @@ function executeFile(
       }
     );
   });
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 

@@ -244,7 +244,7 @@
           "default": 30,
           "minimum": 15,
           "maximum": 600,
-          "description": "Interval for the best-effort cursor --status probe used to count untracked Cursor windows. Reload Cursor after changing this setting."
+          "description": "Interval for the best-effort native window enumeration used to count untracked Cursor windows. Reload Cursor after changing this setting."
         },
         "cursorSessions.maxSqliteRows": {
           "type": "number",

@@ -27,10 +27,12 @@ import {
 import {
   atomicWriteJson,
   createId,
+  errorMessage,
   stableHash
 } from './util';
 import { WindowFocusCoordinator } from './windowFocus';
 import { WindowsNativeFocus } from './windowsNativeFocus';
+import { probeCursorWindows } from './windowsProbe';
 import { workspaceFromRoots } from './workspace';
 
 interface Runtime {
@@ -59,90 +61,10 @@ export async function activate(
 
   const instanceId = createId();
   const compatibility = new CursorCompatibility();
-  const windowsNativeFocus = new WindowsNativeFocus(
-    context.extensionUri.fsPath,
-    () => vscode.window.state.focused,
-    message => output.info(message),
-    undefined,
-    () => currentWorkspace()
-  );
-  await windowsNativeFocus.captureForegroundWindow();
-  void windowsNativeFocus.ensureHandle();
-  const windowFocus = new WindowFocusCoordinator(
-    globalStoragePath,
-    instanceId,
-    async () => {
-      const compatibilityResult =
-        await compatibility.focusCurrentWindow();
-      if (compatibilityResult.kind === 'focused') {
-        return compatibilityResult;
-      }
-      const nativeResult =
-        await windowsNativeFocus.focusCapturedWindow();
-      if (
-        nativeResult.kind === 'unsupported' &&
-        compatibilityResult.kind === 'failed'
-      ) {
-        return compatibilityResult;
-      }
-      return nativeResult;
-    },
-    message => output.warn(message)
-  );
-  let focusControl:
-    | { pipeName: string; token: string }
-    | undefined;
-  try {
-    await windowFocus.start();
-    focusControl = {
-      pipeName: windowFocus.pipeName,
-      token: windowFocus.token
-    };
-  } catch (error) {
-    output.warn(
-      `Could not start cross-window focus control: ${errorMessage(error)}`
-    );
-  }
-  const hookBridge = new CursorHookBridge(
-    globalStoragePath,
-    instanceId
-  );
-  const launchIntents = new LaunchIntentCoordinator(
-    globalStoragePath,
-    instanceId
-  );
-  const liveProvider = new SessionTreeProvider(instanceId, 'live');
-  const otherProvider = new SessionTreeProvider(instanceId, 'other');
-  const liveTreeView = vscode.window.createTreeView(
-    'cursorSessions.liveWorkspaces',
-    {
-      treeDataProvider: liveProvider,
-      showCollapseAll: true
-    }
-  );
-  const otherTreeView = vscode.window.createTreeView(
-    'cursorSessions.otherWorkspaces',
-    {
-      treeDataProvider: otherProvider,
-      showCollapseAll: true
-    }
-  );
-  context.subscriptions.push(
-    liveTreeView,
-    otherTreeView,
-    liveProvider,
-    otherProvider
-  );
 
-  let snapshot: CatalogSnapshot | undefined;
-  let machineStatus: MachineStatus | undefined;
-  let instances: readonly WindowPresence[] = [];
-  let isLeader = false;
-  const sessionDetails = new SessionDetailsProvider(
-    instanceId,
-    () => ({ snapshot, instances, machineStatus })
-  );
-  sessionDetails.register(context);
+  // Declared before any consumer (e.g. the native focus helper below) so the
+  // closure is never invoked while `currentWorkspace` is still in its temporal
+  // dead zone during activation.
   const currentWorkspace = (): WorkspaceInfo | undefined => {
     const roots = (vscode.workspace.workspaceFolders ?? [])
       .filter(folder => folder.uri.scheme === 'file')
@@ -151,186 +73,294 @@ export async function activate(
       ? undefined
       : workspaceFromRoots(roots);
   };
-  const updateViewMessage = (): void => {
-    if (snapshot === undefined) {
-      liveTreeView.message = 'Discovering local Cursor sessions…';
-      return;
+
+  // Long-lived services register their teardown here as soon as they are
+  // created. A failure part way through activation (or a normal deactivate)
+  // then disposes every one of them—timers, the focus pipe server, plugin
+  // registrations—instead of orphaning them.
+  const disposers: Array<() => Promise<void> | void> = [];
+  const disposeAll = async (): Promise<void> => {
+    for (const dispose of disposers.splice(0).reverse()) {
+      try {
+        await dispose();
+      } catch (error) {
+        output.warn(`Error during shutdown: ${errorMessage(error)}`);
+      }
     }
-    const reported = machineStatus?.reportedWindowCount;
-    const additional =
-      reported === undefined ? 0 : Math.max(0, reported - instances.length);
-    const parts = [
-      `${snapshot.sessions.length} sessions`,
-      `${snapshot.plans.length} plans`,
-      `${instances.length} tracked window${
-        instances.length === 1 ? '' : 's'
-      }`,
-      `catalog v${snapshot.schemaVersion} by ${snapshot.writerExtensionVersion}`
-    ];
-    if (additional > 0) {
-      parts.push(`${additional} untracked`);
-    }
-    if (snapshot.warnings.length > 0) {
-      parts.push(`${snapshot.warnings.length} warning${
-        snapshot.warnings.length === 1 ? '' : 's'
-      }`);
-    }
-    if (isLeader) {
-      parts.push('catalog leader');
-    }
-    liveTreeView.message = parts.join(' · ');
   };
 
-  let registry!: InstanceRegistry;
-  registry = new InstanceRegistry(
-    globalStoragePath,
-    instanceId,
-    `${vscode.env.appName} ${vscode.version}`,
-    extensionVersion,
-    currentWorkspace,
-    () => vscode.window.state.focused,
-    focusControl,
-    nextInstances => {
-      instances = nextInstances;
-      liveProvider.updateInstances(nextInstances);
-      otherProvider.updateInstances(nextInstances);
-      sessionDetails.refresh();
-      updateViewMessage();
-    }
-  );
-
-  const detector = new CurrentSessionDetector(
-    compatibility,
-    hookBridge.inboxPath,
-    currentWorkspace,
-    (composerId, evidence, detectionAvailable) => {
-      registry.updateComposer(
-        composerId,
-        evidence,
-        detectionAvailable
+  try {
+    const windowsNativeFocus = new WindowsNativeFocus(
+      context.extensionUri.fsPath,
+      () => vscode.window.state.focused,
+      message => output.info(message),
+      undefined,
+      () => currentWorkspace()
+    );
+    await windowsNativeFocus.captureForegroundWindow();
+    void windowsNativeFocus.ensureHandle();
+    const windowFocus = new WindowFocusCoordinator(
+      globalStoragePath,
+      instanceId,
+      async () => {
+        const compatibilityResult =
+          await compatibility.focusCurrentWindow();
+        if (compatibilityResult.kind === 'focused') {
+          return compatibilityResult;
+        }
+        const nativeResult =
+          await windowsNativeFocus.focusCapturedWindow();
+        if (
+          nativeResult.kind === 'unsupported' &&
+          compatibilityResult.kind === 'failed'
+        ) {
+          return compatibilityResult;
+        }
+        return nativeResult;
+      },
+      message => output.warn(message)
+    );
+    disposers.push(() => windowFocus.dispose());
+    let focusControl:
+      | { pipeName: string; token: string }
+      | undefined;
+    try {
+      await windowFocus.start();
+      focusControl = {
+        pipeName: windowFocus.pipeName,
+        token: windowFocus.token
+      };
+    } catch (error) {
+      output.warn(
+        `Could not start cross-window focus control: ${errorMessage(error)}`
       );
     }
-  );
+    const hookBridge = new CursorHookBridge(
+      globalStoragePath,
+      instanceId
+    );
+    disposers.push(() => hookBridge.dispose());
+    const launchIntents = new LaunchIntentCoordinator(
+      globalStoragePath,
+      instanceId
+    );
+    const liveProvider = new SessionTreeProvider(instanceId, 'live');
+    const otherProvider = new SessionTreeProvider(instanceId, 'other');
+    const liveTreeView = vscode.window.createTreeView(
+      'cursorSessions.liveWorkspaces',
+      {
+        treeDataProvider: liveProvider,
+        showCollapseAll: true
+      }
+    );
+    const otherTreeView = vscode.window.createTreeView(
+      'cursorSessions.otherWorkspaces',
+      {
+        treeDataProvider: otherProvider,
+        showCollapseAll: true
+      }
+    );
+    context.subscriptions.push(
+      liveTreeView,
+      otherTreeView,
+      liveProvider,
+      otherProvider
+    );
 
-  const configuration = vscode.workspace.getConfiguration(
-    'cursorSessions'
-  );
-  const cursorPaths = defaultCursorPaths();
-  const limits = discoveryLimitsFromConfiguration((name, fallback) =>
-    configuration.get<number>(name, fallback)
-  );
-  const synchronizer = new MachineCatalogSynchronizer(
-    globalStoragePath,
-    cursorPaths,
-    limits,
-    registry,
-    {
-      watchEnabled: configuration.get<boolean>('watchEnabled', true),
-      recoveryScanSeconds: configuration.get<number>(
-        'recoveryScanSeconds',
-        60
-      ),
-      diagnosticProbeSeconds: configuration.get<number>(
-        'diagnosticProbeSeconds',
-        30
-      )
-    },
-    (nextSnapshot, nextMachineStatus, nextIsLeader) => {
-      snapshot = nextSnapshot;
-      machineStatus = nextMachineStatus;
-      isLeader = nextIsLeader;
-      liveProvider.updateCatalog(nextSnapshot, nextMachineStatus);
-      otherProvider.updateCatalog(nextSnapshot, nextMachineStatus);
-      sessionDetails.refresh();
-      updateViewMessage();
-    },
-    log
-  );
+    let snapshot: CatalogSnapshot | undefined;
+    let machineStatus: MachineStatus | undefined;
+    let instances: readonly WindowPresence[] = [];
+    let isLeader = false;
+    const sessionDetails = new SessionDetailsProvider(
+      instanceId,
+      () => ({ snapshot, instances, machineStatus })
+    );
+    sessionDetails.register(context);
+    const updateViewMessage = (): void => {
+      if (snapshot === undefined) {
+        const discovering = 'Discovering local Cursor sessions…';
+        liveTreeView.message = discovering;
+        otherTreeView.message = discovering;
+        return;
+      }
+      const reported = machineStatus?.reportedWindowCount;
+      const additional =
+        reported === undefined ? 0 : Math.max(0, reported - instances.length);
+      const parts = [
+        `${snapshot.sessions.length} sessions`,
+        `${snapshot.plans.length} plans`,
+        `${instances.length} tracked window${
+          instances.length === 1 ? '' : 's'
+        }`,
+        `catalog v${snapshot.schemaVersion} by ${snapshot.writerExtensionVersion}`
+      ];
+      if (additional > 0) {
+        parts.push(`${additional} untracked`);
+      }
+      if (snapshot.warnings.length > 0) {
+        parts.push(`${snapshot.warnings.length} warning${
+          snapshot.warnings.length === 1 ? '' : 's'
+        }`);
+      }
+      if (isLeader) {
+        parts.push('catalog leader');
+      }
+      const message = parts.join(' · ');
+      liveTreeView.message = message;
+      otherTreeView.message = message;
+    };
 
-  const workspaceChanged = vscode.workspace.onDidChangeWorkspaceFolders(
-    () => {
-      registry.requestImmediateHeartbeat();
+    const registry = new InstanceRegistry(
+      globalStoragePath,
+      instanceId,
+      `${vscode.env.appName} ${vscode.version}`,
+      extensionVersion,
+      currentWorkspace,
+      () => vscode.window.state.focused,
+      focusControl,
+      nextInstances => {
+        instances = nextInstances;
+        liveProvider.updateInstances(nextInstances);
+        otherProvider.updateInstances(nextInstances);
+        sessionDetails.refresh();
+        updateViewMessage();
+      }
+    );
+    disposers.push(() => registry.dispose());
+
+    const detector = new CurrentSessionDetector(
+      compatibility,
+      hookBridge.inboxPath,
+      currentWorkspace,
+      (composerId, evidence, detectionAvailable) => {
+        registry.updateComposer(
+          composerId,
+          evidence,
+          detectionAvailable
+        );
+      }
+    );
+    disposers.push(() => detector.dispose());
+
+    const configuration = vscode.workspace.getConfiguration(
+      'cursorSessions'
+    );
+    const cursorPaths = defaultCursorPaths();
+    const limits = discoveryLimitsFromConfiguration((name, fallback) =>
+      configuration.get<number>(name, fallback)
+    );
+    const synchronizer = new MachineCatalogSynchronizer(
+      globalStoragePath,
+      cursorPaths,
+      limits,
+      registry,
+      {
+        watchEnabled: configuration.get<boolean>('watchEnabled', true),
+        recoveryScanSeconds: configuration.get<number>(
+          'recoveryScanSeconds',
+          60
+        ),
+        diagnosticProbeSeconds: configuration.get<number>(
+          'diagnosticProbeSeconds',
+          30
+        )
+      },
+      (nextSnapshot, nextMachineStatus, nextIsLeader) => {
+        snapshot = nextSnapshot;
+        machineStatus = nextMachineStatus;
+        isLeader = nextIsLeader;
+        liveProvider.updateCatalog(nextSnapshot, nextMachineStatus);
+        otherProvider.updateCatalog(nextSnapshot, nextMachineStatus);
+        sessionDetails.refresh();
+        updateViewMessage();
+      },
+      log,
+      () => probeCursorWindows(() => windowsNativeFocus.listCursorWindows())
+    );
+    disposers.push(() => synchronizer.dispose());
+
+    const workspaceChanged = vscode.workspace.onDidChangeWorkspaceFolders(
+      () => {
+        registry.requestImmediateHeartbeat();
+        liveProvider.refresh();
+        otherProvider.refresh();
+      }
+    );
+    const windowChanged = vscode.window.onDidChangeWindowState(event => {
+      registry.updateFocus(event.focused);
+      if (event.focused) {
+        void windowsNativeFocus.captureForegroundWindow();
+      }
       liveProvider.refresh();
       otherProvider.refresh();
-    }
-  );
-  const windowChanged = vscode.window.onDidChangeWindowState(event => {
-    registry.updateFocus(event.focused);
-    if (event.focused) {
-      void windowsNativeFocus.captureForegroundWindow();
-    }
-    liveProvider.refresh();
-    otherProvider.refresh();
-    sessionDetails.refresh();
-  });
-  const configurationChanged =
-    vscode.workspace.onDidChangeConfiguration(event => {
-      if (event.affectsConfiguration('cursorSessions')) {
-        void synchronizer.requestRefresh();
-      }
+      sessionDetails.refresh();
     });
-  context.subscriptions.push(
-    workspaceChanged,
-    windowChanged,
-    configurationChanged
-  );
+    const configurationChanged =
+      vscode.workspace.onDidChangeConfiguration(event => {
+        if (event.affectsConfiguration('cursorSessions')) {
+          void synchronizer.requestRefresh();
+        }
+      });
+    context.subscriptions.push(
+      workspaceChanged,
+      windowChanged,
+      configurationChanged
+    );
 
-  registerCommands(
-    context,
-    synchronizer,
-    launchIntents,
-    windowFocus,
-    windowsNativeFocus,
-    sessionDetails,
-    instanceId,
-    globalStoragePath,
-    () => instances,
-    () => snapshot,
-    log,
-    message => output.warn(message)
-  );
-
-  await registry.start();
-  void windowsNativeFocus.captureForegroundWindow();
-  detector.start();
-  try {
-    await claimPendingResume(
+    registerCommands(
+      context,
+      synchronizer,
       launchIntents,
-      compatibility,
-      detector,
-      registry,
-      currentWorkspace
+      windowFocus,
+      windowsNativeFocus,
+      sessionDetails,
+      instanceId,
+      globalStoragePath,
+      () => instances,
+      () => snapshot,
+      log,
+      message => output.warn(message)
     );
-  } catch (error) {
-    output.error(
-      `Could not claim pending resume request: ${errorMessage(error)}`
-    );
-  }
-  try {
-    const warning = await hookBridge.start();
-    if (warning !== undefined) {
-      output.warn(warning);
-    }
-  } catch (error) {
-    output.warn(
-      `Could not register Cursor session hooks: ${errorMessage(error)}`
-    );
-  }
-  void synchronizer.start().catch(error => {
-    output.error(`Catalog synchronization failed: ${errorMessage(error)}`);
-  });
-  void cleanOldHookObservations(hookBridge.inboxPath);
-  void launchIntents.cleanup();
 
-  runtime = {
-    async dispose(): Promise<void> {
-      detector.dispose();
-      hookBridge.dispose();
-      await synchronizer.dispose();
-      await registry.dispose();
-      await windowFocus.dispose();
+    await registry.start();
+    void windowsNativeFocus.captureForegroundWindow();
+    detector.start();
+    try {
+      await claimPendingResume(
+        launchIntents,
+        compatibility,
+        detector,
+        registry,
+        currentWorkspace
+      );
+    } catch (error) {
+      output.error(
+        `Could not claim pending resume request: ${errorMessage(error)}`
+      );
     }
-  };
+    try {
+      const warning = await hookBridge.start();
+      if (warning !== undefined) {
+        output.warn(warning);
+      }
+    } catch (error) {
+      output.warn(
+        `Could not register Cursor session hooks: ${errorMessage(error)}`
+      );
+    }
+    void synchronizer.start().catch(error => {
+      output.error(`Catalog synchronization failed: ${errorMessage(error)}`);
+    });
+    void cleanOldHookObservations(hookBridge.inboxPath);
+    void launchIntents.cleanup();
+
+    runtime = {
+      dispose: disposeAll
+    };
+  } catch (error) {
+    await disposeAll();
+    throw error;
+  }
 }
 
 export async function deactivate(): Promise<void> {
@@ -727,8 +757,4 @@ async function claimPendingResume(
       return result;
     }
   );
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

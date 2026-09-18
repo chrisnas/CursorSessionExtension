@@ -10,7 +10,7 @@ import {
 import { bindPlans, PlanScanner } from './plans';
 import { readDesktopCatalog } from './sqliteCatalog';
 import { TranscriptCatalogReader } from './transcripts';
-import { contentHash, maximum, minimum } from './util';
+import { contentHash, errorMessage, maximum, minimum } from './util';
 import { sameWorkspace } from './workspace';
 
 export class CursorCatalogService {
@@ -316,8 +316,4 @@ function compareSessions(left: SessionInfo, right: SessionInfo): number {
     }) ||
     left.nativeId.localeCompare(right.nativeId)
   );
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

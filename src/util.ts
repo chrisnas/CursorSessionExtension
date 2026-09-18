@@ -240,3 +240,14 @@ export function delay(milliseconds: number): Promise<void> {
 export function normalizedPathKey(candidate: string): string {
   return path.resolve(candidate).replace(/[\\/]+$/, '').toLocaleUpperCase();
 }
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function isMissingPath(error: unknown): boolean {
+  return (
+    isRecord(error) &&
+    (error['code'] === 'ENOENT' || error['code'] === 'ENOTDIR')
+  );
+}

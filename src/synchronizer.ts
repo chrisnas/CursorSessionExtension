@@ -15,9 +15,9 @@ import type { InstanceRegistry } from './presence';
 import {
   createId,
   readJsonFile,
-  atomicWriteJson
+  atomicWriteJson,
+  errorMessage
 } from './util';
-import { probeCursorWindows } from './windowsProbe';
 
 export interface SynchronizerOptions extends CatalogWatcherOptions {
   diagnosticProbeSeconds: number;
@@ -77,7 +77,8 @@ export class MachineCatalogSynchronizer {
       machineStatus: MachineStatus | undefined,
       isLeader: boolean
     ) => void,
-    private readonly log: (message: string) => void
+    private readonly log: (message: string) => void,
+    private readonly probe: () => Promise<MachineStatus>
   ) {
     const sharedPaths = sharedCatalogPaths(
       globalStoragePath,
@@ -236,7 +237,7 @@ export class MachineCatalogSynchronizer {
     }
     this.probeInFlight = true;
     try {
-      const status = await probeCursorWindows();
+      const status = await this.probe();
       if (
         !this.registry.isLeader ||
         this.disposed ||
@@ -331,8 +332,4 @@ export class MachineCatalogSynchronizer {
       leader
     );
   }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

@@ -5,7 +5,7 @@ import {
   statSync
 } from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import {
   isMainThread,
   parentPort,
@@ -25,7 +25,9 @@ import {
 import {
   asArray,
   asString,
+  errorMessage,
   firstString,
+  isMissingPath,
   isRecord,
   maximum,
   minimum,
@@ -36,6 +38,19 @@ import {
   extractWorkspaceRoots,
   workspaceFromRoots
 } from './workspace';
+
+type SqliteModule = typeof import('node:sqlite');
+
+// node:sqlite is experimental and is loaded lazily, and only from the worker
+// thread. The main extension host imports this module too (for
+// readDesktopCatalog, which merely spawns the worker), so it must never
+// require('node:sqlite') at module-load time—a runtime without the built-in
+// would otherwise fail activation outright instead of degrading to a warning.
+let sqliteModule: SqliteModule | undefined;
+function loadSqlite(): SqliteModule {
+  sqliteModule ??= require('node:sqlite') as SqliteModule;
+  return sqliteModule;
+}
 
 interface WorkerRequest {
   kind: 'cursor-session-explorer-sqlite-scan';
@@ -112,11 +127,12 @@ export function readDesktopCatalogSync(
   const databases = discoverDatabases(paths, warnings, scanState);
   const builders = new Map<string, DesktopBuilder>();
   const selectedIds = new Set<string>();
+  const { DatabaseSync: SqliteDatabase } = loadSqlite();
 
   for (const descriptor of databases) {
     let database: DatabaseSync | undefined;
     try {
-      database = new DatabaseSync(descriptor.path, {
+      database = new SqliteDatabase(descriptor.path, {
         readOnly: true,
         timeout: 1_500
       });
@@ -157,7 +173,7 @@ export function readDesktopCatalogSync(
     } catch (error) {
       scanState.complete = false;
       warnings.push(
-        `Could not read Cursor database '${descriptor.path}': ${message(error)}`
+        `Could not read Cursor database '${descriptor.path}': ${errorMessage(error)}`
       );
     } finally {
       try {
@@ -206,10 +222,10 @@ function discoverDatabases(
       withFileTypes: true
     });
   } catch (error) {
-    if (!isMissing(error)) {
+    if (!isMissingPath(error)) {
       scanState.complete = false;
       warnings.push(
-        `Could not enumerate Cursor workspace storage: ${message(error)}`
+        `Could not enumerate Cursor workspace storage: ${errorMessage(error)}`
       );
     }
     return result;
@@ -888,14 +904,6 @@ function compareSessions(left: SessionInfo, right: SessionInfo): number {
   );
 }
 
-function isMissing(error: unknown): boolean {
-  return isRecord(error) && error['code'] === 'ENOENT';
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 const request = workerData as WorkerRequest | undefined;
 if (
   !isMainThread &&
@@ -908,7 +916,7 @@ if (
   } catch (error) {
     parentPort?.postMessage({
       items: [],
-      warnings: [`SQLite worker failed: ${message(error)}`],
+      warnings: [`SQLite worker failed: ${errorMessage(error)}`],
       complete: false
     } satisfies SourceResult<SessionInfo>);
   }

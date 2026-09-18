@@ -3,3 +3,4 @@ dist/
 *.vsix
 .vitest/
 coverage/
+tmp-*.mjs
