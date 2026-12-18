@@ -1,9 +1,75 @@
 import { describe, expect, it } from 'vitest';
-import type { SessionInfo } from '../src/model';
+import { unknownWorkspace, type SessionInfo } from '../src/model';
 import { linkSubagentParents, mergeSessions } from '../src/catalog';
 import { workspaceFromRoots } from '../src/workspace';
 
 describe('Cursor catalog merge', () => {
+  const composer = (id: string, parent?: string) => session({
+    catalogId: `cursor:${id}`, nativeId: id, title: id,
+    workspace: workspaceFromRoots(['C:/repo']), selectedInStore: false,
+    transcriptPaths: [], metadata: { 'cursor.parentComposerId': parent }
+  });
+
+  it('prefers explicit SQLite parents and keeps nested placement display-only', () => {
+    const root = composer('root');
+    root.metadata['cursor.childSessionIds'] = 'child,grandchild';
+    const child = composer('child', 'root');
+    const grandchild = composer('grandchild', 'child');
+    child.workspace = grandchild.workspace = unknownWorkspace;
+    const linked = linkSubagentParents([grandchild, child, root]);
+    expect(linked[0]).toMatchObject({
+      sessionKind: 'subagent', parentSessionId: child.catalogId,
+      workspace: unknownWorkspace, workspaceInference: { workspace: root.workspace }
+    });
+    expect(linked[1]?.parentSessionId).toBe(root.catalogId);
+  });
+
+  it('breaks cycles, keeps orphans and does not choose between conflicting parents', () => {
+    const a = composer('a', 'b');
+    const b = composer('b', 'a');
+    a.metadata['cursor.childSessionIds'] = b.metadata['cursor.childSessionIds'] = 'shared';
+    const warnings: string[] = [];
+    const linked = linkSubagentParents([a, b, composer('orphan', 'absent'), composer('shared')], warnings);
+    expect(linked).toHaveLength(4);
+    expect(linked.filter(item => item.parentSessionId)).toHaveLength(1);
+    expect(warnings.join()).toMatch(/cycle/i);
+    expect(warnings.join()).toContain('orphan');
+    expect(warnings.join()).toContain('shared');
+  });
+
+  it('does not let side-chat seed turns claim plans in either session', () => {
+    const root = composer('root');
+    root.metadata['cursor.childSessionIds'] = 'side';
+    root.planActivities = [1, 2].map(turnNumber => ({
+      id: `turn${turnNumber}`, nativeSessionId: 'root', sourceSessionId: 'side',
+      turnNumber, sourcePath: 'side.jsonl', kind: 'created', successful: true
+    }));
+    const side = composer('side', 'root');
+    side.subagentType = 'side-chat';
+    side.metadata['cursor.sideChatSeedTurnCount'] = '1';
+    side.planActivities = [{ ...root.planActivities[0]!, id: 'copy', nativeSessionId: 'side' }];
+    const [parent, chat] = linkSubagentParents([root, side]);
+    expect(parent?.planActivities).toEqual([]);
+    expect(chat?.parentSessionId).toBeUndefined();
+    expect(chat?.sessionKind).toBe('main');
+    expect(chat?.planActivities).toMatchObject([{ id: 'turn2', nativeSessionId: 'side' }]);
+    expect(root.planActivities).toHaveLength(2);
+  });
+
+  it('prefers observed timestamps over database writes and retains the latest transcript model', () => {
+    const desktop = composer('same');
+    desktop.metadata['cursor.timestampProvenance'] = 'database-mtime';
+    desktop.lastActivity = 900;
+    desktop.model = 'old';
+    const transcript = composer('same');
+    transcript.lastActivity = 400;
+    transcript.model = 'new';
+    const [merged] = mergeSessions([desktop], [transcript]);
+    expect(merged?.lastActivity).toBe(400);
+    expect(merged?.metadata['cursor.timestampProvenance']).toBeUndefined();
+    expect(merged?.model).toBe('new');
+  });
+
   it('merges desktop and transcript records with one native identity', () => {
     const workspace = workspaceFromRoots([String.raw`C:\repo`]);
     const desktop = session({

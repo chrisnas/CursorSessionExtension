@@ -14,10 +14,9 @@ import {
 } from 'node:worker_threads';
 import type { CursorPaths } from './cursorPaths';
 import {
+  noWorkspace,
   unknownWorkspace,
   type DiscoveryLimits,
-  type PlanActivity,
-  type SessionKind,
   type SessionInfo,
   type SourceResult,
   type WorkspaceInfo
@@ -27,6 +26,7 @@ import {
   asString,
   errorMessage,
   firstString,
+  firstValue,
   isMissingPath,
   isRecord,
   maximum,
@@ -36,6 +36,7 @@ import {
 } from './util';
 import {
   extractWorkspaceRoots,
+  normalizeRoot,
   workspaceFromRoots
 } from './workspace';
 
@@ -56,20 +57,30 @@ interface WorkerRequest {
   kind: 'cursor-session-explorer-sqlite-scan';
   paths: CursorPaths;
   limits: DiscoveryLimits;
+  reportProgress: boolean;
 }
+
+type DesktopResult = SourceResult<SessionInfo> & { workspaces: WorkspaceInfo[] };
+type ProgressCallback = (sessions: SessionInfo[]) => void;
+type WorkerMessage = { sessions: SessionInfo[] } | DesktopResult;
+type TableName = 'cursorDiskKV' | 'ItemTable' | 'composerHeaders';
 
 interface DatabaseDescriptor {
   path: string;
   isGlobal: boolean;
   manifestWorkspace: WorkspaceInfo;
+  modifiedAt?: number;
 }
 
 interface DesktopBuilder {
   nativeId: string;
   title?: string;
   titlePriority: number;
-  sessionKind: SessionKind;
+  isSubagent: boolean;
+  parentComposerId?: string;
+  sideChatSeedTurnCount?: number;
   subagentType?: string;
+  isArchived?: boolean;
   workspace: WorkspaceInfo;
   workspacePriority: number;
   startedAt?: number;
@@ -77,8 +88,7 @@ interface DesktopBuilder {
   model?: string;
   mode?: string;
   hasContent: boolean;
-  selected: boolean;
-  planActivities: PlanActivity[];
+  latestDatabaseWrite?: number;
   databasePaths: Set<string>;
 }
 
@@ -86,93 +96,143 @@ interface SqliteRow {
   [key: string]: unknown;
 }
 
-interface SqliteScanState {
-  complete: boolean;
-}
-
-interface ComposerClassification {
-  isSubagent?: boolean;
-  subagentType?: string;
-}
-
 export function readDesktopCatalog(
   paths: CursorPaths,
-  limits: DiscoveryLimits
-): Promise<SourceResult<SessionInfo>> {
+  limits: DiscoveryLimits,
+  signal?: AbortSignal,
+  onProgress?: ProgressCallback
+): Promise<DesktopResult> {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const request: WorkerRequest = {
       kind: 'cursor-session-explorer-sqlite-scan',
       paths,
-      limits
+      limits,
+      reportProgress: onProgress !== undefined
     };
     const worker = new Worker(__filename, { workerData: request });
-    worker.once('message', value => {
-      resolve(value as SourceResult<SessionInfo>);
-    });
-    worker.once('error', reject);
-    worker.once('exit', code => {
-      if (code !== 0) {
-        reject(new Error(`SQLite catalog worker exited with code ${code}.`));
+    const cleanup = () => {
+      signal?.removeEventListener('abort', abort);
+      worker.off('message', receive);
+    };
+    const stop = (reason: unknown) => {
+      cleanup();
+      void worker.terminate();
+      reject(reason);
+    };
+    const abort = () => stop(signal?.reason);
+    const receive = (message: WorkerMessage) => {
+      if ('sessions' in message) {
+        try {
+          onProgress?.(message.sessions);
+        } catch (error) {
+          stop(error);
+        }
+        return;
       }
+      cleanup();
+      resolve(message);
+    };
+    signal?.addEventListener('abort', abort, { once: true });
+    worker.on('message', receive);
+    worker.once('error', error => {
+      cleanup();
+      reject(error);
+    });
+    worker.once('exit', code => {
+      cleanup();
+      // No-op after settlement. A clean exit without a result must not hang.
+      reject(new Error(`SQLite catalog worker exited with code ${code}.`));
     });
   });
 }
 
 export function readDesktopCatalogSync(
   paths: CursorPaths,
-  limits: DiscoveryLimits
-): SourceResult<SessionInfo> {
-  const warnings: string[] = [];
-  const scanState: SqliteScanState = { complete: true };
-  const databases = discoverDatabases(paths, warnings, scanState);
-  const builders = new Map<string, DesktopBuilder>();
-  const selectedIds = new Set<string>();
-  const { DatabaseSync: SqliteDatabase } = loadSqlite();
+  limits: DiscoveryLimits,
+  onProgress?: ProgressCallback
+): DesktopResult {
+  return new DesktopCatalogScan(limits, onProgress).read(paths);
+}
 
-  for (const descriptor of databases) {
+class DesktopCatalogScan {
+  private readonly _warnings: string[] = [];
+  private readonly _manifests = new Map<string, WorkspaceInfo>();
+  private readonly _builders = new Map<string, DesktopBuilder>();
+  private readonly _selectedIds = new Set<string>();
+  private readonly _pending: DesktopBuilder[] = [];
+  private _nextProgress = 0;
+
+  public constructor(
+    private readonly _limits: DiscoveryLimits,
+    private readonly _onProgress?: ProgressCallback
+  ) {}
+
+  public read(paths: CursorPaths): DesktopResult {
+    // Index every manifest before opening any database, including the global one.
+    for (const descriptor of this.discoverDatabases(paths)) {
+      this.readDatabase(descriptor);
+    }
+    this.flushProgress();
+    const items = [...this._builders.values()]
+      .filter(builder => builder.hasContent)
+      .map(builder => toSession(builder, this._selectedIds))
+      .sort(compareSessions);
+    const workspaces = new Map<string, WorkspaceInfo>();
+    for (const workspace of this._manifests.values()) {
+      workspaces.set(workspace.key, workspace);
+    }
+    return {
+      items,
+      workspaces: [...workspaces.values()],
+      warnings: this._warnings,
+      complete: this._warnings.length === 0
+    };
+  }
+
+  private warn(message: string): void {
+    if (this._warnings.length < 200) {
+      this._warnings.push(message);
+    }
+  }
+
+  private flushProgress(): void {
+    if (this._pending.length === 0) {
+      return;
+    }
+    this._onProgress?.(
+      this._pending.map(builder => toSession(builder, this._selectedIds))
+    );
+    this._pending.length = 0;
+    this._nextProgress = Date.now() + 125;
+  }
+
+  private readDatabase(descriptor: DatabaseDescriptor): void {
     let database: DatabaseSync | undefined;
     try {
+      const { DatabaseSync: SqliteDatabase } = loadSqlite();
+      descriptor.modifiedAt = statSync(descriptor.path).mtimeMs;
       database = new SqliteDatabase(descriptor.path, {
         readOnly: true,
         timeout: 1_500
       });
       const tables = tableNames(database);
-      if (tables.has('cursordiskkv')) {
-        readCursorDiskKv(
-          database,
-          descriptor,
-          builders,
-          selectedIds,
-          limits,
-          warnings,
-          scanState
-        );
+      const supported = ['cursorDiskKV', 'ItemTable', 'composerHeaders'] as const;
+      const present = supported.filter(table => tables.has(table.toLowerCase()));
+      if (present.length === 0) {
+        this.warn(`No supported Cursor tables in '${descriptor.path}'.`);
       }
-      if (tables.has('itemtable')) {
-        readItemTable(
-          database,
-          descriptor,
-          builders,
-          selectedIds,
-          limits,
-          warnings,
-          scanState
-        );
-      }
-      if (tables.has('composerheaders')) {
-        readComposerHeaders(
-          database,
-          descriptor,
-          builders,
-          selectedIds,
-          limits,
-          warnings,
-          scanState
-        );
+      for (const table of present) {
+        try {
+          this.readTable(database, descriptor, table);
+        } catch (error) {
+          this.warn(
+            `Could not read Cursor ${table} in '${descriptor.path}': ${errorMessage(error)}`
+          );
+        }
       }
     } catch (error) {
-      scanState.complete = false;
-      warnings.push(
+      this.warn(
         `Could not read Cursor database '${descriptor.path}': ${errorMessage(error)}`
       );
     } finally {
@@ -184,352 +244,210 @@ export function readDesktopCatalogSync(
     }
   }
 
-  for (const selectedId of selectedIds) {
-    const builder = builders.get(selectedId);
-    if (builder !== undefined) {
-      builder.selected = true;
+  private discoverDatabases(paths: CursorPaths): DatabaseDescriptor[] {
+    const result: DatabaseDescriptor[] = [];
+    if (existsSync(paths.globalDatabase)) {
+      result.push({
+        path: paths.globalDatabase,
+        isGlobal: true,
+        manifestWorkspace: unknownWorkspace
+      });
     }
-  }
 
-  const sessions = [...builders.values()]
-    .filter(builder => builder.hasContent)
-    .map(toSession)
-    .sort(compareSessions);
-  return {
-    items: sessions,
-    warnings: warnings.slice(0, 200),
-    complete: scanState.complete
-  };
-}
-
-function discoverDatabases(
-  paths: CursorPaths,
-  warnings: string[],
-  scanState: SqliteScanState
-): DatabaseDescriptor[] {
-  const result: DatabaseDescriptor[] = [];
-  if (existsSync(paths.globalDatabase)) {
-    result.push({
-      path: paths.globalDatabase,
-      isGlobal: true,
-      manifestWorkspace: unknownWorkspace
-    });
-  }
-
-  let directories;
-  try {
-    directories = readdirSync(paths.workspaceStorageRoot, {
-      withFileTypes: true
-    });
-  } catch (error) {
-    if (!isMissingPath(error)) {
-      scanState.complete = false;
-      warnings.push(
-        `Could not enumerate Cursor workspace storage: ${errorMessage(error)}`
-      );
+    let directories;
+    try {
+      directories = readdirSync(paths.workspaceStorageRoot, {
+        withFileTypes: true
+      });
+    } catch (error) {
+      if (!isMissingPath(error)) {
+        this.warn(
+          `Could not enumerate Cursor workspace storage: ${errorMessage(error)}`
+        );
+      }
+      return result;
     }
-    return result;
-  }
 
-  for (const directory of directories) {
-    if (!directory.isDirectory() || directory.isSymbolicLink()) {
-      continue;
+    for (const directory of directories) {
+      if (!directory.isDirectory() || directory.isSymbolicLink()) {
+        continue;
+      }
+      const directoryPath = path.join(paths.workspaceStorageRoot, directory.name);
+      const manifestWorkspace = this.readManifestWorkspace(directoryPath);
+      if (manifestWorkspace.kind === 'normal') {
+        this._manifests.set(directory.name.toLowerCase(), manifestWorkspace);
+      }
+      const databasePath = path.join(directoryPath, 'state.vscdb');
+      if (existsSync(databasePath)) {
+        result.push({ path: databasePath, isGlobal: false, manifestWorkspace });
+      }
     }
-    const directoryPath = path.join(paths.workspaceStorageRoot, directory.name);
-    const databasePath = path.join(directoryPath, 'state.vscdb');
-    if (!existsSync(databasePath)) {
-      continue;
-    }
-    result.push({
-      path: databasePath,
-      isGlobal: false,
-      manifestWorkspace: readManifestWorkspace(directoryPath)
-    });
-  }
-  return result.sort((left, right) =>
-    left.path.localeCompare(right.path, undefined, {
-      sensitivity: 'base'
-    })
-  );
-}
-
-function readManifestWorkspace(directoryPath: string): WorkspaceInfo {
-  const manifestPath = path.join(directoryPath, 'workspace.json');
-  let payload: unknown;
-  try {
-    payload = JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown;
-  } catch {
-    return unknownWorkspace;
-  }
-  if (!isRecord(payload)) {
-    return unknownWorkspace;
+    return result.sort((left, right) => left.path.localeCompare(right.path));
   }
 
-  const folder = firstString(payload, 'folder', 'rootPath');
-  if (folder !== undefined) {
-    return workspaceFromRoots([folder]);
-  }
-
-  const workspaceFile = firstString(payload, 'workspace');
-  if (workspaceFile === undefined) {
-    return unknownWorkspace;
-  }
-  const normalizedWorkspaceFile = uriOrPath(workspaceFile);
-  if (normalizedWorkspaceFile === undefined) {
-    return unknownWorkspace;
-  }
-  try {
-    const definition = JSON.parse(
-      readFileSync(normalizedWorkspaceFile, 'utf8')
-    ) as unknown;
-    if (!isRecord(definition)) {
+  private readManifestWorkspace(directoryPath: string): WorkspaceInfo {
+    const manifestPath = path.join(directoryPath, 'workspace.json');
+    try {
+      const payload = this.readWorkspaceFile(manifestPath);
+      const folder = firstString(payload, 'folder', 'rootPath', 'workspacePath');
+      if (folder !== undefined) {
+        return workspaceFromRoots([folder]);
+      }
+      const workspaceFile = firstString(payload, 'workspace');
+      const file = workspaceFile && normalizeRoot(workspaceFile);
+      if (!file) {
+        return unknownWorkspace;
+      }
+      const definition = this.readWorkspaceFile(file);
+      const roots: string[] = [];
+      for (const item of asArray(definition['folders'])) {
+        const root = isRecord(item) ? firstString(item, 'path', 'uri') : undefined;
+        if (root !== undefined) {
+          roots.push(/^[a-z]+:/i.test(root) ? root : path.resolve(path.dirname(file), root));
+        }
+      }
+      return workspaceFromRoots(roots);
+    } catch (error) {
+      if (!isMissingPath(error)) {
+        this.warn(`Could not read Cursor workspace manifest '${manifestPath}': ${errorMessage(error)}`);
+      }
       return unknownWorkspace;
     }
-    const roots = asArray(definition['folders'])
-      .map(folderValue => {
-        if (!isRecord(folderValue)) {
-          return undefined;
-        }
-        const root = firstString(folderValue, 'path', 'uri');
-        if (root === undefined) {
-          return undefined;
-        }
-        if (/^[a-z]+:/i.test(root) || path.isAbsolute(root)) {
-          return root;
-        }
-        return path.resolve(path.dirname(normalizedWorkspaceFile), root);
-      })
-      .filter((item): item is string => item !== undefined);
-    return workspaceFromRoots(roots);
-  } catch {
-    return unknownWorkspace;
   }
-}
 
-function readCursorDiskKv(
-  database: DatabaseSync,
-  descriptor: DatabaseDescriptor,
-  builders: Map<string, DesktopBuilder>,
-  selectedIds: Set<string>,
-  limits: DiscoveryLimits,
-  warnings: string[],
-  scanState: SqliteScanState
-): void {
-  const composers = boundedRows(
-    database,
-    'cursorDiskKV',
-    "key LIKE 'composerData:%'",
-    limits,
-    warnings,
-    scanState,
-    descriptor.path
-  );
-  for (const row of composers) {
-    const key = asString(row['key']);
-    const raw = valueText(row['value']);
-    if (key === undefined || raw === undefined) {
-      continue;
+  private readWorkspaceFile(file: string): Record<string, unknown> {
+    if (statSync(file).size > this._limits.maxValueBytes) {
+      throw new Error('Workspace JSON exceeds the configured byte limit.');
     }
-    const expectedId = key.slice('composerData:'.length);
-    processPayload(
-      raw,
-      expectedId,
-      descriptor,
-      builders,
-      selectedIds,
-      descriptor.isGlobal ? 100 : 90,
-      warnings
-    );
+    const payload: unknown = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    if (!isRecord(payload)) {
+      throw new Error('Expected a workspace JSON object.');
+    }
+    return payload;
   }
 
-  // Composer headers are sufficient for the workspace/session/plan tree.
-  // Plan ownership comes from agent transcripts. Avoiding bubble hydration
-  // turns a multi-second full-KV scan into indexed composer-header reads.
-}
-
-function readItemTable(
-  database: DatabaseSync,
-  descriptor: DatabaseDescriptor,
-  builders: Map<string, DesktopBuilder>,
-  selectedIds: Set<string>,
-  limits: DiscoveryLimits,
-  warnings: string[],
-  scanState: SqliteScanState
-): void {
-  const statement = database.prepare(`
-    SELECT key,
-           length(CAST(value AS BLOB)) AS valueLength,
-           CASE WHEN length(CAST(value AS BLOB)) <= ? THEN value ELSE NULL END AS value
-    FROM ItemTable
-    WHERE key IN ('composer.composerHeaders', 'composer.composerData')
-    LIMIT 2`);
-  const rows = statement.all(limits.maxValueBytes) as SqliteRow[];
-  for (const row of rows) {
-    const raw = valueText(row['value']);
-    if (raw === undefined) {
-      if (Number(row['valueLength']) > limits.maxValueBytes) {
-        warnings.push(
-          `Skipped an oversized Cursor ItemTable value in '${descriptor.path}'.`
-        );
-        scanState.complete = false;
+  private readTable(
+    database: DatabaseSync,
+    descriptor: DatabaseDescriptor,
+    table: TableName
+  ): void {
+    const names = database
+      .prepare(`PRAGMA table_info(${quoteIdentifier(table)})`)
+      .all()
+      .map(row => String(row['name']));
+    const column = (...aliases: string[]) => {
+      const name = pickColumn(names, ...aliases);
+      return name === undefined ? undefined : quoteIdentifier(name);
+    };
+    const headers = table === 'composerHeaders';
+    const id = headers
+      ? column('composerId', 'composer_id', 'id', 'key')
+      : column('key');
+    const value = headers
+      ? column('value', 'data', 'json', 'header')
+      : column('value');
+    const source = `Cursor ${table} in '${descriptor.path}'`;
+    if (!value || (!headers && !id)) {
+      this.warn(`${source} lacks required ${headers ? 'value column' : 'key/value columns'}.`);
+      return;
+    }
+    const isSubagent = headers && column('isSubagent', 'is_subagent');
+    const agentType = headers && column(
+      'subagentTypeName', 'subagentType', 'subagent_type_name', 'subagent_type'
+    );
+    // Only fetch composer rows. Bubble payloads are not part of the catalog.
+    const filter = table === 'cursorDiskKV'
+      ? "WHERE key LIKE 'composerData:%' ORDER BY key"
+      : table === 'ItemTable'
+        ? "WHERE key IN ('composer.composerHeaders', 'composer.composerData') ORDER BY key"
+        : '';
+    const statement = database.prepare(`
+      SELECT ${id ?? 'NULL'} AS rowId,
+             ${isSubagent || 'NULL'} AS isSubagent,
+             ${agentType || 'NULL'} AS subagentType,
+             length(CAST(${value} AS BLOB)) AS valueLength,
+             CASE WHEN length(CAST(${value} AS BLOB)) <= ? THEN ${value} END AS value
+      FROM ${quoteIdentifier(table)}
+      ${filter}
+      LIMIT ?`);
+    statement.setReadBigInts(true);
+    const { maxValueBytes, maxSqliteRows } = this._limits;
+    const priority = { cursorDiskKV: 100, ItemTable: 80, composerHeaders: 60 }[table]
+      - (descriptor.isGlobal ? 0 : 10);
+    let count = 0;
+    for (const row of statement.iterate(maxValueBytes, maxSqliteRows + 1)) {
+      if (++count > maxSqliteRows) {
+        this.warn(`${source} exceeded the ${maxSqliteRows} row limit.`);
+        break;
       }
-      continue;
-    }
-    processPayload(
-      raw,
-      undefined,
-      descriptor,
-      builders,
-      selectedIds,
-      descriptor.isGlobal ? 80 : 70,
-      warnings
-    );
-  }
-}
-
-function readComposerHeaders(
-  database: DatabaseSync,
-  descriptor: DatabaseDescriptor,
-  builders: Map<string, DesktopBuilder>,
-  selectedIds: Set<string>,
-  limits: DiscoveryLimits,
-  warnings: string[],
-  scanState: SqliteScanState
-): void {
-  const columns = database
-    .prepare('PRAGMA table_info("composerHeaders")')
-    .all() as SqliteRow[];
-  const names = columns
-    .map(row => asString(row['name']))
-    .filter((item): item is string => item !== undefined);
-  const idColumn = pickColumn(names, 'composerId', 'id', 'key');
-  const valueColumn = pickColumn(
-    names,
-    'value',
-    'data',
-    'json',
-    'header'
-  );
-  if (valueColumn === undefined) {
-    warnings.push(
-      `Cursor table composerHeaders in '${descriptor.path}' has no recognized value column.`
-    );
-    return;
-  }
-
-  const idExpression =
-    idColumn === undefined ? 'NULL' : quoteIdentifier(idColumn);
-  const valueIdentifier = quoteIdentifier(valueColumn);
-  const isSubagentColumn = pickColumn(
-    names,
-    'isSubagent',
-    'is_subagent'
-  );
-  const subagentTypeColumn = pickColumn(
-    names,
-    'subagentTypeName',
-    'subagentType',
-    'subagent_type_name',
-    'subagent_type'
-  );
-  const isSubagentExpression =
-    isSubagentColumn === undefined
-      ? 'NULL'
-      : quoteIdentifier(isSubagentColumn);
-  const subagentTypeExpression =
-    subagentTypeColumn === undefined
-      ? 'NULL'
-      : quoteIdentifier(subagentTypeColumn);
-  let rows = database
-    .prepare(`
-      SELECT ${idExpression} AS composerId,
-             ${isSubagentExpression} AS isSubagent,
-             ${subagentTypeExpression} AS subagentType,
-             length(CAST(${valueIdentifier} AS BLOB)) AS valueLength,
-             CASE WHEN length(CAST(${valueIdentifier} AS BLOB)) <= ?
-                  THEN ${valueIdentifier} ELSE NULL END AS value
-      FROM "composerHeaders"
-      LIMIT ?`)
-    .all(
-      limits.maxValueBytes,
-      limits.maxSqliteRows + 1
-    ) as SqliteRow[];
-  if (rows.length > limits.maxSqliteRows) {
-    rows = rows.slice(0, limits.maxSqliteRows);
-    warnings.push(
-      `Cursor composerHeaders scan reached ${limits.maxSqliteRows} rows in '${descriptor.path}'.`
-    );
-    scanState.complete = false;
-  }
-  for (const row of rows) {
-    const raw = valueText(row['value']);
-    if (raw === undefined) {
-      if (Number(row['valueLength']) > limits.maxValueBytes) {
-        warnings.push(
-          `Skipped an oversized Cursor composer header in '${descriptor.path}'.`
-        );
-        scanState.complete = false;
+      const expectedId = table === 'cursorDiskKV'
+        ? asString(row['rowId'])?.slice('composerData:'.length)
+        : headers ? row['rowId'] : undefined;
+      if (table !== 'ItemTable' && id && !validId(expectedId)) {
+        this.warn(`Skipped invalid composer ID in ${source}.`);
+        continue;
       }
-      continue;
-    }
-    processPayload(
-      raw,
-      asString(row['composerId']),
-      descriptor,
-      builders,
-      selectedIds,
-      descriptor.isGlobal ? 60 : 50,
-      warnings,
-      {
-        isSubagent: booleanValue(row['isSubagent']),
-        subagentType: asString(row['subagentType'])
+      if (Number(row['valueLength']) > maxValueBytes) {
+        this.warn(`Skipped oversized value in ${source}.`);
+        continue;
       }
-    );
+      const raw = valueText(row['value']);
+      if (!raw?.trim()) {
+        this.warn(`Skipped empty or invalid value in ${source}.`);
+        continue;
+      }
+      let payload: unknown;
+      try {
+        payload = JSON.parse(raw);
+      } catch {
+        this.warn(`Skipped malformed JSON in ${source}.`);
+        continue;
+      }
+      const expected = asString(expectedId);
+      if (table === 'ItemTable') {
+        collectSelectedIds(payload, this._selectedIds, 0);
+      }
+      let entries = 0;
+      for (const { candidate, key } of composerObjects(payload, expected, headers)) {
+        if (++entries > maxSqliteRows) {
+          this.warn(`${source} exceeded the ${maxSqliteRows} composer payload limit.`);
+          break;
+        }
+        if (!isRecord(candidate)) {
+          this.warn(`Skipped malformed composer in ${source}.`);
+          continue;
+        }
+        const identity = firstValue(candidate, 'composerId', 'composer_id', 'id', 'uuid');
+        const composerId = identity === undefined ? key : identity;
+        if (!validId(composerId)) {
+          this.warn(`Skipped invalid composer ID in ${source}.`);
+          continue;
+        }
+        if (key !== undefined && key !== composerId) {
+          this.warn(`Skipped composer ID mismatch between key and payload in ${source}.`);
+          continue;
+        }
+        if (table !== 'ItemTable') {
+          collectSelectedIds(candidate, this._selectedIds, 0);
+        }
+        this.mergeComposer(composerId, candidate, descriptor, row, priority);
+      }
+    }
   }
-}
 
-function processPayload(
-  raw: string,
-  expectedId: string | undefined,
-  descriptor: DatabaseDescriptor,
-  builders: Map<string, DesktopBuilder>,
-  selectedIds: Set<string>,
-  priority: number,
-  warnings: string[],
-  classification?: ComposerClassification
-): void {
-  let payload: unknown;
-  try {
-    payload = JSON.parse(raw) as unknown;
-  } catch {
-    if (warnings.length < 200) {
-      warnings.push(
-        `Ignored malformed Cursor JSON from '${descriptor.path}'.`
-      );
-    }
-    return;
-  }
-
-  collectSelectedIds(payload, selectedIds, 0);
-  const composers = composerObjects(payload, expectedId);
-  for (const composer of composers) {
-    const payloadId = firstString(
-      composer,
-      'composerId',
-      'composer_id',
-      'id',
-      'uuid'
-    );
-    const composerId = payloadId ?? expectedId;
-    if (composerId === undefined) {
-      continue;
-    }
-    const builder = getBuilder(builders, composerId);
-    if (classification?.isSubagent === true) {
-      builder.sessionKind = 'subagent';
-    }
-    builder.subagentType ??= classification?.subagentType;
+  private mergeComposer(
+    composerId: string,
+    composer: Record<string, unknown>,
+    descriptor: DatabaseDescriptor,
+    row: SqliteRow,
+    priority: number
+  ): void {
+    const builder = getBuilder(this._builders, composerId);
+    builder.isSubagent ||= booleanValue(row['isSubagent']) === true;
+    builder.subagentType ??= asString(row['subagentType']);
+    this.applyRelationship(builder, composer);
     builder.databasePaths.add(descriptor.path);
+    builder.latestDatabaseWrite = maximum(builder.latestDatabaseWrite, descriptor.modifiedAt);
     const title = firstString(composer, 'name', 'title', 'subtitle');
     if (
       title !== undefined &&
@@ -540,68 +458,150 @@ function processPayload(
     }
     builder.startedAt = minimum(
       builder.startedAt,
-      timestampFrom(composer, 'createdAt', 'created_at', 'created')
+      timestampFrom(composer, 'createdAt', 'created_at', 'created', 'creationTime', 'creation_time')
     );
     builder.lastActivity = maximum(
       builder.lastActivity,
       timestampFrom(
         composer,
         'lastUpdatedAt',
+        'last_updated_at',
         'updatedAt',
         'updated_at',
-        'lastActivityAt'
+        'lastActivityAt',
+        'last_activity_at'
       )
     );
-    builder.model ??= firstString(
-      composer,
-      'model',
-      'modelName',
-      'model_name'
+    builder.isArchived ??= booleanValue(
+      firstValue(composer, 'isArchived', 'is_archived', 'archived')
     );
-    const modelConfig = isRecord(composer['modelConfig'])
-      ? composer['modelConfig']
-      : undefined;
-    builder.model ??=
-      modelConfig === undefined
-        ? undefined
-        : firstString(modelConfig, 'modelName', 'model', 'name');
+    builder.model ??= this.readModel(composer);
     builder.mode ??= firstString(
       composer,
       'mode',
       'unifiedMode',
+      'unified_mode',
       'composerMode',
       'composer_mode'
     );
-    builder.hasContent ||= hasConversationContent(composer);
-
-    const roots = extractWorkspaceRoots(composer);
-    if (roots.length > 0 && priority >= builder.workspacePriority) {
-      builder.workspace = workspaceFromRoots(roots);
-      builder.workspacePriority = priority;
-    } else {
-      applyManifestWorkspace(builder, descriptor, priority - 5);
+    this.applyWorkspace(builder, composer, descriptor, priority);
+    // Enqueue the first transition only. The final result includes subsequent merges.
+    if (!builder.hasContent && hasConversationContent(composer)) {
+      builder.hasContent = true;
+      if (this._onProgress) {
+        this._pending.push(builder);
+        if (this._pending.length >= 256 || Date.now() >= this._nextProgress) {
+          this.flushProgress();
+        }
+      }
     }
+  }
+
+  private applyWorkspace(
+    builder: DesktopBuilder,
+    composer: Record<string, unknown>,
+    descriptor: DatabaseDescriptor,
+    priority: number
+  ): void {
+    const identifier = firstValue(composer, 'workspaceIdentifier', 'workspace_identifier');
+    const id = (
+      (isRecord(identifier) ? firstString(identifier, 'id', 'workspaceId', 'workspace_id') : undefined)
+      ?? firstString(composer, 'workspaceId', 'workspace_id')
+    )?.toLowerCase();
+    const mapped = id === 'empty-window' ? noWorkspace : id && this._manifests.get(id);
+    const explicit = workspaceFromRoots(extractWorkspaceRoots(composer, true));
+    // Evidence outranks the table priority, even across database boundaries.
+    const workspace = explicit.kind === 'normal' ? explicit : mapped || descriptor.manifestWorkspace;
+    const rank = (explicit.kind === 'normal' ? 200 : mapped ? 100 : 0) + priority;
+    if (workspace.kind !== 'unknown' && rank >= builder.workspacePriority) {
+      builder.workspace = workspace;
+      builder.workspacePriority = rank;
+    } else if (builder.workspace.kind === 'unknown') {
+      const cwd = firstString(composer, 'cwd', 'workingDirectory', 'working_directory');
+      if (cwd) {
+        builder.workspace = workspaceFromRoots([cwd]);
+      }
+    }
+  }
+
+  private applyRelationship(
+    builder: DesktopBuilder,
+    composer: Record<string, unknown>
+  ): void {
+    const info = firstValue(composer, 'subagentInfo', 'subagent_info');
+    if (!isRecord(info)) {
+      return;
+    }
+    const parent = firstValue(info, 'parentComposerId', 'parent_composer_id');
+    if (!validId(parent)) {
+      if (parent !== undefined && parent !== null) {
+        this.warn(`Ignored invalid parent composer ID for '${builder.nativeId}'.`);
+      }
+      return;
+    }
+    const type = firstString(info, 'subagentTypeName', 'subagent_type_name', 'type');
+    const sideChat = type?.toLowerCase() === 'side-chat';
+    if (builder.parentComposerId && builder.parentComposerId !== parent && !sideChat) {
+      return;
+    }
+    if (builder.parentComposerId !== parent) {
+      builder.sideChatSeedTurnCount = undefined;
+    }
+    builder.parentComposerId = parent;
+    if (type && builder.subagentType?.toLowerCase() !== 'side-chat') {
+      builder.subagentType = type;
+    }
+    const seed = firstValue(info, 'sideChatSeedTurnCount', 'side_chat_seed_turn_count');
+    const count = typeof seed === 'string' && /^\d+$/.test(seed) ? Number(seed) : seed;
+    if (typeof count === 'number' && Number.isInteger(count) && count >= 0 && count <= 100_000) {
+      builder.sideChatSeedTurnCount ??= count;
+    }
+  }
+
+  private readModel(composer: Record<string, unknown>): string | undefined {
+    const keys = ['model', 'modelName', 'model_name', 'modelId', 'model_id'];
+    const direct = firstString(composer, ...keys);
+    if (direct) {
+      return direct;
+    }
+    for (const name of [
+      'model', 'modelDetails', 'modelInfo', 'modelConfig', 'selectedModel',
+      'model_details', 'model_info', 'model_config', 'selected_model'
+    ]) {
+      const nested = composer[name];
+      if (isRecord(nested)) {
+        const model = firstString(nested, ...keys, 'name', 'id');
+        if (model) {
+          return model;
+        }
+      }
+    }
+    return firstString(composer, 'selectedModel', 'selected_model');
   }
 }
 
-function composerObjects(
+function validId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 512 &&
+    value === value.trim() && !value.includes('\0');
+}
+
+function* composerObjects(
   payload: unknown,
-  expectedId: string | undefined
-): Record<string, unknown>[] {
+  expectedId: string | undefined,
+  headers: boolean
+): Generator<{ candidate: unknown; key?: string }> {
   if (Array.isArray(payload)) {
-    return payload.flatMap(item => composerObjects(item, undefined));
+    for (const candidate of payload) {
+      yield { candidate, key: expectedId };
+    }
+    return;
   }
-  if (!isRecord(payload)) {
-    return [];
-  }
-  if (
-    expectedId !== undefined ||
-    firstString(payload, 'composerId', 'composer_id', 'uuid') !== undefined
-  ) {
-    return [payload];
+  if (!isRecord(payload) || firstValue(payload, 'composerId', 'composer_id', 'uuid') !== undefined) {
+    yield { candidate: payload, key: expectedId };
+    return;
   }
 
-  const result: Record<string, unknown>[] = [];
+  let container = false;
   for (const name of [
     'allComposers',
     'composerHeaders',
@@ -610,22 +610,25 @@ function composerObjects(
     'composerData'
   ]) {
     const value = payload[name];
+    if (value === undefined) {
+      continue;
+    }
+    container = true;
     if (Array.isArray(value)) {
-      result.push(...value.filter(isRecord));
+      for (const candidate of value) {
+        yield { candidate, key: expectedId };
+      }
     } else if (isRecord(value)) {
       for (const [id, candidate] of Object.entries(value)) {
-        if (isRecord(candidate)) {
-          result.push(
-            firstString(candidate, 'composerId', 'composer_id', 'id') ===
-              undefined
-              ? { composerId: id, ...candidate }
-              : candidate
-          );
-        }
+        yield { candidate, key: expectedId ?? id };
       }
+    } else {
+      yield { candidate: value };
     }
   }
-  return result;
+  if (!container && (headers || expectedId !== undefined || 'id' in payload || hasConversationContent(payload))) {
+    yield { candidate: payload, key: expectedId };
+  }
 }
 
 function collectSelectedIds(
@@ -645,42 +648,54 @@ function collectSelectedIds(
   if (!isRecord(value)) {
     return;
   }
-  for (const name of ['selectedComposerId', 'selected_composer_id']) {
-    const id = asString(value[name]);
-    if (id !== undefined) {
-      selectedIds.add(id);
-    }
-  }
   for (const name of [
+    'selectedComposerId',
+    'selected_composer_id',
     'selectedComposerIds',
     'selected_composer_ids',
-    'lastFocusedComposerIds'
+    'lastFocusedComposerIds',
+    'last_focused_composer_ids'
   ]) {
-    const candidate = value[name];
-    if (Array.isArray(candidate)) {
-      for (const item of candidate) {
-        const id =
-          typeof item === 'string'
-            ? asString(item)
-            : isRecord(item)
-              ? firstString(item, 'id', 'composerId')
-              : undefined;
-        if (id !== undefined) {
-          selectedIds.add(id);
-        }
-      }
-    }
+    collectIdentityValues(value[name], selectedIds, 0);
   }
   for (const name of ['composerData', 'workspace', 'state']) {
     collectSelectedIds(value[name], selectedIds, depth + 1);
   }
 }
 
+function collectIdentityValues(
+  value: unknown,
+  selectedIds: Set<string>,
+  depth: number
+): void {
+  if (depth > 6) {
+    return;
+  }
+  if (validId(value)) {
+    selectedIds.add(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) {
+      collectIdentityValues(item, selectedIds, depth + 1);
+    }
+  } else if (isRecord(value)) {
+    for (const [key, item] of Object.entries(value)) {
+      if (item === true && validId(key)) {
+        selectedIds.add(key);
+      } else {
+        collectIdentityValues(item, selectedIds, depth + 1);
+      }
+    }
+  }
+}
+
 function hasConversationContent(composer: Record<string, unknown>): boolean {
   for (const name of [
     'fullConversationHeadersOnly',
+    'full_conversation_headers_only',
     'conversationHeaders',
+    'conversation_headers',
     'fullConversation',
+    'full_conversation',
     'conversation',
     'messages',
     'bubbles'
@@ -692,20 +707,6 @@ function hasConversationContent(composer: Record<string, unknown>): boolean {
   return false;
 }
 
-function applyManifestWorkspace(
-  builder: DesktopBuilder,
-  descriptor: DatabaseDescriptor,
-  priority: number
-): void {
-  if (
-    descriptor.manifestWorkspace.kind === 'normal' &&
-    priority >= builder.workspacePriority
-  ) {
-    builder.workspace = descriptor.manifestWorkspace;
-    builder.workspacePriority = priority;
-  }
-}
-
 function getBuilder(
   builders: Map<string, DesktopBuilder>,
   nativeId: string
@@ -715,12 +716,10 @@ function getBuilder(
     builder = {
       nativeId,
       titlePriority: 0,
-      sessionKind: 'main',
+      isSubagent: false,
       workspace: unknownWorkspace,
       workspacePriority: 0,
       hasContent: false,
-      selected: false,
-      planActivities: [],
       databasePaths: new Set()
     };
     builders.set(nativeId, builder);
@@ -728,93 +727,45 @@ function getBuilder(
   return builder;
 }
 
-function toSession(builder: DesktopBuilder): SessionInfo {
+function toSession(builder: DesktopBuilder, selectedIds: Set<string>): SessionInfo {
+  const child = builder.isSubagent || builder.parentComposerId !== undefined;
+  const sideChat = builder.subagentType?.toLowerCase() === 'side-chat';
+  const metadata: SessionInfo['metadata'] = {
+    'cursor.source': 'desktop-sqlite',
+    'cursor.databaseCount': builder.databasePaths.size.toString()
+  };
+  if (builder.parentComposerId !== undefined) {
+    metadata['cursor.parentComposerId'] = builder.parentComposerId;
+  }
+  if (builder.workspace.roots.length > 1) {
+    metadata['cursor.workspaceResolution'] = 'explicit-workspace-roots';
+  }
+  if (builder.sideChatSeedTurnCount !== undefined) {
+    metadata['cursor.sideChatSeedTurnCount'] = String(builder.sideChatSeedTurnCount);
+  }
+  if (builder.isArchived !== undefined) {
+    metadata['cursor.isArchived'] = String(builder.isArchived);
+  }
+  if (builder.lastActivity === undefined && builder.latestDatabaseWrite !== undefined) {
+    metadata['cursor.timestampProvenance'] = 'database-mtime';
+  }
   return {
     catalogId: `cursor:${builder.nativeId}`,
     nativeId: builder.nativeId,
     title: builder.title ?? builder.nativeId,
-    sessionKind: builder.sessionKind,
+    sessionKind: child && !sideChat ? 'subagent' : 'main',
     subagentType: builder.subagentType,
     workspace: builder.workspace,
     startedAt: builder.startedAt,
-    lastActivity:
-      builder.lastActivity ??
-      latestFileWrite(builder.databasePaths),
+    lastActivity: builder.lastActivity ?? builder.latestDatabaseWrite,
     transcriptPaths: [],
-    selectedInStore: builder.selected,
+    selectedInStore: selectedIds.has(builder.nativeId),
     hasContent: builder.hasContent,
     model: builder.model,
     mode: builder.mode,
-    planActivities: deduplicateActivities(builder.planActivities),
-    metadata: {
-      'cursor.source': 'desktop-sqlite',
-      'cursor.databaseCount': builder.databasePaths.size.toString()
-    }
+    planActivities: [],
+    metadata
   };
-}
-
-function latestFileWrite(paths: Set<string>): number | undefined {
-  let latest: number | undefined;
-  for (const databasePath of paths) {
-    try {
-      latest = maximum(latest, statSync(databasePath).mtimeMs);
-    } catch {
-      // The catalog remains useful if Cursor rotated a database.
-    }
-  }
-  return latest;
-}
-
-function deduplicateActivities(
-  activities: PlanActivity[]
-): PlanActivity[] {
-  return [...new Map(activities.map(item => [item.id, item])).values()];
-}
-
-function boundedRows(
-  database: DatabaseSync,
-  table: string,
-  where: string,
-  limits: DiscoveryLimits,
-  warnings: string[],
-  scanState: SqliteScanState,
-  databasePath: string
-): SqliteRow[] {
-  let rows = database
-    .prepare(`
-      SELECT key,
-             length(CAST(value AS BLOB)) AS valueLength,
-             CASE WHEN length(CAST(value AS BLOB)) <= ?
-                  THEN value ELSE NULL END AS value
-      FROM ${quoteIdentifier(table)}
-      WHERE ${where}
-      ORDER BY key
-      LIMIT ?`)
-    .all(
-      limits.maxValueBytes,
-      limits.maxSqliteRows + 1
-    ) as SqliteRow[];
-  if (rows.length > limits.maxSqliteRows) {
-    rows = rows.slice(0, limits.maxSqliteRows);
-    warnings.push(
-      `Cursor ${table} scan reached ${limits.maxSqliteRows} rows in '${databasePath}'.`
-    );
-    scanState.complete = false;
-  }
-  const oversized = rows.filter(
-    row =>
-      row['value'] === null &&
-      Number(row['valueLength']) > limits.maxValueBytes
-  ).length;
-  if (oversized > 0) {
-    warnings.push(
-      `Skipped ${oversized} oversized Cursor ${table} value${
-        oversized === 1 ? '' : 's'
-      } in '${databasePath}'.`
-    );
-    scanState.complete = false;
-  }
-  return rows;
 }
 
 function tableNames(database: DatabaseSync): Set<string> {
@@ -823,7 +774,7 @@ function tableNames(database: DatabaseSync): Set<string> {
     .all() as SqliteRow[];
   return new Set(
     rows
-      .map(row => asString(row['name'])?.toLocaleLowerCase())
+      .map(row => asString(row['name'])?.toLowerCase())
       .filter((item): item is string => item !== undefined)
   );
 }
@@ -849,7 +800,13 @@ function booleanValue(value: unknown): boolean | undefined {
     return value === 0n ? false : value === 1n ? true : undefined;
   }
   if (typeof value === 'string') {
-    return value === '0' ? false : value === '1' ? true : undefined;
+    const normalized = value.toLowerCase();
+    if (normalized === '0' || normalized === 'false') {
+      return false;
+    }
+    if (normalized === '1' || normalized === 'true') {
+      return true;
+    }
   }
   return undefined;
 }
@@ -860,10 +817,7 @@ function pickColumn(
 ): string | undefined {
   for (const candidate of candidates) {
     const match = columns.find(
-      column =>
-        column.localeCompare(candidate, undefined, {
-          sensitivity: 'base'
-        }) === 0
+      column => column.toLowerCase() === candidate.toLowerCase()
     );
     if (match !== undefined) {
       return match;
@@ -874,22 +828,6 @@ function pickColumn(
 
 function quoteIdentifier(value: string): string {
   return `"${value.replace(/"/g, '""')}"`;
-}
-
-function uriOrPath(value: string): string | undefined {
-  if (/^file:/i.test(value)) {
-    try {
-      const url = new URL(value);
-      let result = decodeURIComponent(url.pathname);
-      if (/^\/[a-z]:/i.test(result)) {
-        result = result.slice(1);
-      }
-      return result;
-    } catch {
-      return undefined;
-    }
-  }
-  return path.isAbsolute(value) ? value : undefined;
 }
 
 function compareSessions(left: SessionInfo, right: SessionInfo): number {
@@ -910,14 +848,18 @@ if (
   request?.kind === 'cursor-session-explorer-sqlite-scan'
 ) {
   try {
+    const progress = request.reportProgress
+      ? (sessions: SessionInfo[]) => parentPort?.postMessage({ sessions } satisfies WorkerMessage)
+      : undefined;
     parentPort?.postMessage(
-      readDesktopCatalogSync(request.paths, request.limits)
+      readDesktopCatalogSync(request.paths, request.limits, progress)
     );
   } catch (error) {
     parentPort?.postMessage({
       items: [],
+      workspaces: [],
       warnings: [`SQLite worker failed: ${errorMessage(error)}`],
       complete: false
-    } satisfies SourceResult<SessionInfo>);
+    } satisfies DesktopResult);
   }
 }

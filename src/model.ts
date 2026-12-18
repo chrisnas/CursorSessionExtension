@@ -13,6 +13,12 @@ export interface WorkspaceInfo {
   kind: WorkspaceKind;
 }
 
+// For grouping and tooltips only. Resume and presence use the canonical workspace.
+export interface WorkspaceInference {
+  workspace: WorkspaceInfo;
+  evidence: string[];
+}
+
 export type PlanActivityKind = 'created' | 'updated' | 'referenced';
 
 export interface PlanActivity {
@@ -20,6 +26,9 @@ export interface PlanActivity {
   kind: PlanActivityKind;
   nativeSessionId: string;
   sourcePath: string;
+  sourceSessionId?: string;
+  turnNumber?: number;
+  supportsWorkspaceInference?: boolean;
   timestamp?: number;
   planPath?: string;
   structuredKey?: string;
@@ -37,6 +46,7 @@ export interface SessionInfo {
   parentSessionId?: string;
   subagentType?: string;
   workspace: WorkspaceInfo;
+  workspaceInference?: WorkspaceInference;
   startedAt?: number;
   lastActivity?: number;
   transcriptPaths: string[];
@@ -61,7 +71,9 @@ export interface PlanInfo {
   markdown: string;
   structuredKey?: string;
   modifiedAt?: number;
+  activityModifiedAt?: number;
   workspace: WorkspaceInfo;
+  workspaceInference?: WorkspaceInference;
   boundSessionId?: string;
   bindingEvidence: Evidence;
   bindingReason: PlanBindingReason;
@@ -71,6 +83,7 @@ export const catalogSchemaVersion = 2 as const;
 
 export interface CatalogSnapshot {
   schemaVersion: typeof catalogSchemaVersion;
+  provisional?: boolean;
   revision: string;
   generatedAt: number;
   writerInstanceId: string;

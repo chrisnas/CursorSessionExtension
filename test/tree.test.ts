@@ -24,6 +24,35 @@ import {
 } from '../src/tree';
 
 describe('tree projection', () => {
+  it('displays nested subagents and an inferred orphan plan without changing resume or ownership', () => {
+    const workspace = workspaceFromRoots(['C:/repo']);
+    const root = sessionFixture('root', workspace);
+    const child = sessionFixture('child', workspace);
+    const grandchild = sessionFixture('grandchild', unknownWorkspace);
+    child.sessionKind = grandchild.sessionKind = 'subagent';
+    child.parentSessionId = root.catalogId;
+    grandchild.parentSessionId = child.catalogId;
+    grandchild.workspaceInference = { workspace, evidence: ['Parent session'] };
+    const plan: PlanInfo = {
+      catalogId: 'cursor:plan:example', title: 'Example', path: 'example.plan.md', markdown: '',
+      bindingReason: 'unbound', bindingEvidence: 'unavailable', workspace: unknownWorkspace,
+      workspaceInference: { workspace, evidence: ['Prompt'] }
+    };
+    const snapshot: CatalogSnapshot = {
+      schemaVersion: catalogSchemaVersion, revision: 'nested', generatedAt: 1,
+      writerInstanceId: 'test', writerExtensionVersion: 'test',
+      sessions: [grandchild, child, root], plans: [plan], warnings: []
+    };
+    const roots = buildScopedTreeRoots(snapshot, [presenceFixture('current', workspace)], 'live');
+    const node = findNode(roots, `workspace:${workspace.key}`)!;
+    expect(node.children[0]?.children[0]?.children[0]?.session).toBe(grandchild);
+    expect(grandchild.workspace).toBe(unknownWorkspace);
+    expect(node.children[1]?.plan).toBe(plan);
+    expect(plan.boundSessionId).toBeUndefined();
+    expect(plan.workspace).toBe(unknownWorkspace);
+    expect(buildWorkspaceGroups(snapshot).unassignedPlans).toEqual([]);
+  });
+
   it('gives unconfirmed Cursor selections a distinct amber visual', () => {
     const workspace = workspaceFromRoots([String.raw`C:\repo`]);
     const main = sessionFixture('main', workspace);

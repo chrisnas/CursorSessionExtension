@@ -2,7 +2,7 @@
   "name": "cursor-session-explorer",
   "displayName": "Cursor Session Explorer",
   "description": "Browse local Cursor workspaces, sessions, and plans, switch to tracked windows, and reopen sessions.",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "publisher": "chrisnas",
   "license": "MIT",
   "engines": {
@@ -64,6 +64,12 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "cursorSessions.cancelDiscovery",
+        "title": "Cancel Cursor Session Discovery",
+        "enablement": "cursorSessions.scanning",
+        "icon": "$(stop-circle)"
+      },
+      {
         "command": "cursorSessions.openWorkspace",
         "title": "Open Workspace in New Cursor Window",
         "icon": "$(folder-opened)"
@@ -91,6 +97,11 @@
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "cursorSessions.cancelDiscovery",
+          "when": "cursorSessions.scanning && view =~ /^cursorSessions\\.(liveWorkspaces|otherWorkspaces)$/",
+          "group": "navigation"
+        },
         {
           "command": "cursorSessions.refresh",
           "when": "view =~ /^cursorSessions\\.(liveWorkspaces|otherWorkspaces)$/",
@@ -233,6 +244,13 @@
           "minimum": 10,
           "maximum": 3600,
           "description": "Interval for a full safety scan that recovers from missed filesystem events. Reload Cursor after changing this setting."
+        },
+        "cursorSessions.discoveryTimeoutSeconds": {
+          "type": "number",
+          "default": 120,
+          "minimum": 5,
+          "maximum": 1800,
+          "description": "Time budget for each catalog scan. A timeout keeps the last published catalog. Reload Cursor after changing this setting."
         },
         "cursorSessions.experimentalIdeResume": {
           "type": "boolean",

@@ -21,7 +21,10 @@ import {
 
 export interface SynchronizerOptions extends CatalogWatcherOptions {
   diagnosticProbeSeconds: number;
+  discoveryTimeoutSeconds?: number;
 }
+
+export type DiscoveryStatus = 'scanning' | 'cancelled' | 'timed-out' | 'failed';
 
 export interface SharedCatalogPaths {
   snapshot: string;
@@ -61,8 +64,11 @@ export class MachineCatalogSynchronizer {
   private becomingLeader = false;
   private disposed = false;
   private leadershipEpoch = 0;
-  private probeInFlight = false;
+  private _probeTask?: Promise<void>;
   private snapshot: CatalogSnapshot | undefined;
+  private _preview?: CatalogSnapshot;
+  private _discovery?: DiscoveryStatus;
+  private _scan?: AbortController;
   private machineStatus: MachineStatus | undefined;
   private lastEmittedLeader: boolean | undefined;
 
@@ -75,7 +81,8 @@ export class MachineCatalogSynchronizer {
     private readonly changed: (
       snapshot: CatalogSnapshot | undefined,
       machineStatus: MachineStatus | undefined,
-      isLeader: boolean
+      isLeader: boolean,
+      discovery?: DiscoveryStatus
     ) => void,
     private readonly log: (message: string) => void,
     private readonly probe: () => Promise<MachineStatus>
@@ -93,13 +100,18 @@ export class MachineCatalogSynchronizer {
   public async start(): Promise<void> {
     await mkdir(this.globalStoragePath, { recursive: true });
     await this.loadSharedState();
-    await this.tick();
     if (this.disposed) {
       return;
     }
+    // Leadership can change even while the first discovery is still running.
     this.tickTimer = setInterval(() => {
       void this.tick();
     }, 2_000);
+    await this.tick();
+  }
+
+  public cancelDiscovery(): void {
+    this._scan?.abort();
   }
 
   public async requestRefresh(): Promise<void> {
@@ -160,27 +172,7 @@ export class MachineCatalogSynchronizer {
         this.options,
         async reason => {
           this.log(`Refreshing Cursor catalog (${reason}).`);
-          const snapshot = await this.catalog.scan(
-            this.registry.instanceId,
-            this.registry.extensionVersion
-          );
-          if (
-            this.disposed ||
-            !this.registry.isLeader ||
-            epoch !== this.leadershipEpoch ||
-            this.watcher !== watcher
-          ) {
-            this.log(
-              `Discarded catalog revision from stale leadership epoch ${epoch}.`
-            );
-            return;
-          }
-          await atomicWriteJson(this.snapshotPath, snapshot);
-          this.acceptSnapshot(snapshot);
-          this.log(
-            `Catalog revision ${snapshot.revision.slice(0, 10)} contains ` +
-              `${snapshot.sessions.length} sessions and ${snapshot.plans.length} plans.`
-          );
+          await this.discover(epoch);
         },
         error => {
           this.log(`Catalog refresh failed: ${errorMessage(error)}`);
@@ -194,16 +186,18 @@ export class MachineCatalogSynchronizer {
         epoch !== this.leadershipEpoch ||
         this.watcher !== watcher
       ) {
-        await this.stopLeaderServices();
+        if (this.watcher === watcher) {
+          await this.stopLeaderServices();
+        }
         return;
       }
-      void this.runDiagnosticProbe(epoch);
+      this.scheduleProbe(epoch);
       const seconds = Math.max(
         15,
         Math.min(600, this.options.diagnosticProbeSeconds)
       );
       this.probeTimer = setInterval(() => {
-        void this.runDiagnosticProbe(epoch);
+        this.scheduleProbe(epoch);
       }, seconds * 1_000);
     } catch (error) {
       this.log(
@@ -215,8 +209,78 @@ export class MachineCatalogSynchronizer {
     }
   }
 
+  private async discover(epoch: number): Promise<void> {
+    const active = () => !this.disposed && this.registry.isLeader && epoch === this.leadershipEpoch;
+    if (!active()) {
+      return;
+    }
+    const controller = new AbortController();
+    this._scan = controller;
+    const seconds = this.options.discoveryTimeoutSeconds ?? 120;
+    const deadline = performance.now() + seconds * 1_000;
+    const timeout = setTimeout(() => controller.abort('timeout'), seconds * 1_000);
+    this._discovery = 'scanning';
+    try {
+      this.emit();
+      const snapshot = await this.catalog.scan(
+        this.registry.instanceId,
+        this.registry.extensionVersion,
+        controller.signal,
+        this.snapshot ? undefined : preview => {
+          if (active() && !controller.signal.aborted && !this.snapshot) {
+            this._preview = preview;
+            this.emit();
+          }
+        }
+      );
+      // A synchronous final projection can finish before the timer gets a turn.
+      if (performance.now() >= deadline) {
+        controller.abort('timeout');
+      }
+      controller.signal.throwIfAborted();
+      if (!active()) {
+        return;
+      }
+      // Only the final, reconciled result enters the shared atomic write.
+      clearTimeout(timeout);
+      this._scan = undefined;
+      await atomicWriteJson(this.snapshotPath, snapshot);
+      if (!active()) {
+        return;
+      }
+      this._discovery = undefined;
+      this.acceptSnapshot(snapshot);
+      this.log(
+        `Catalog revision ${snapshot.revision.slice(0, 10)} contains ` +
+          `${snapshot.sessions.length} sessions and ${snapshot.plans.length} plans.`
+      );
+    } catch (error) {
+      if (!active()) {
+        return;
+      }
+      if (!controller.signal.aborted) {
+        this._discovery = 'failed';
+        throw error;
+      }
+      this._discovery = controller.signal.reason === 'timeout' ? 'timed-out' : 'cancelled';
+      this.log(`Catalog scan ${this._discovery}; no snapshot published.`);
+    } finally {
+      clearTimeout(timeout);
+      if (this._scan === controller) {
+        this._scan = undefined;
+      }
+      if (active()) {
+        this._preview = undefined;
+        this.emit();
+      }
+    }
+  }
+
   private async stopLeaderServices(): Promise<void> {
     this.leadershipEpoch++;
+    this.cancelDiscovery();
+    this._preview = undefined;
+    this._discovery = undefined;
     if (this.probeTimer !== undefined) {
       clearInterval(this.probeTimer);
       this.probeTimer = undefined;
@@ -229,27 +293,25 @@ export class MachineCatalogSynchronizer {
         `Instance ${this.registry.instanceId} stopped catalog leader services.`
       );
     }
+    await this._probeTask;
   }
 
-  private async runDiagnosticProbe(epoch: number): Promise<void> {
-    if (this.probeInFlight) {
+  private scheduleProbe(epoch: number): void {
+    if (this._probeTask) {
       return;
     }
-    this.probeInFlight = true;
-    try {
-      const status = await this.probe();
-      if (
-        !this.registry.isLeader ||
-        this.disposed ||
-        epoch !== this.leadershipEpoch
-      ) {
-        return;
-      }
-      await atomicWriteJson(this.machineStatusPath, status);
-      this.acceptMachineStatus(status);
-    } finally {
-      this.probeInFlight = false;
-    }
+    this._probeTask = this.probe()
+      .then(async status => {
+        const active = () => this.registry.isLeader && !this.disposed && epoch === this.leadershipEpoch;
+        if (active()) {
+          await atomicWriteJson(this.machineStatusPath, status);
+          if (active()) {
+            this.acceptMachineStatus(status);
+          }
+        }
+      })
+      .catch(error => this.log(`Window probe failed: ${errorMessage(error)}`))
+      .finally(() => { this._probeTask = undefined; });
   }
 
   private async consumeRefreshRequests(): Promise<void> {
@@ -327,9 +389,10 @@ export class MachineCatalogSynchronizer {
     const leader = this.registry.isLeader;
     this.lastEmittedLeader = leader;
     this.changed(
-      this.snapshot,
+      this.snapshot ?? this._preview,
       this.machineStatus,
-      leader
+      leader,
+      this._discovery
     );
   }
 }

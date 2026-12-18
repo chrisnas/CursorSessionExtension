@@ -18,7 +18,7 @@ import type {
   WorkspaceInfo
 } from './model';
 import { InstanceRegistry } from './presence';
-import { MachineCatalogSynchronizer } from './synchronizer';
+import { MachineCatalogSynchronizer, type DiscoveryStatus } from './synchronizer';
 import { SessionDetailsProvider } from './sessionDetails';
 import {
   SessionTreeNode,
@@ -171,14 +171,22 @@ export async function activate(
     let machineStatus: MachineStatus | undefined;
     let instances: readonly WindowPresence[] = [];
     let isLeader = false;
+    let discovery: DiscoveryStatus | undefined;
     const sessionDetails = new SessionDetailsProvider(
       instanceId,
       () => ({ snapshot, instances, machineStatus })
     );
     sessionDetails.register(context);
     const updateViewMessage = (): void => {
+      const progress = discovery === 'scanning'
+        ? snapshot?.provisional ? 'Discovering (preliminary)' : 'Scanning…'
+        : discovery === 'timed-out' ? 'Scan timed out'
+        : discovery === 'cancelled' ? 'Scan cancelled'
+        : discovery === 'failed' ? 'Scan failed' : undefined;
       if (snapshot === undefined) {
-        const discovering = 'Discovering local Cursor sessions…';
+        const discovering = progress && discovery !== 'scanning'
+          ? `${progress}. Use Refresh to retry.`
+          : 'Discovering local Cursor sessions…';
         liveTreeView.message = discovering;
         otherTreeView.message = discovering;
         return;
@@ -194,6 +202,9 @@ export async function activate(
         }`,
         `catalog v${snapshot.schemaVersion} by ${snapshot.writerExtensionVersion}`
       ];
+      if (progress) {
+        parts.unshift(progress);
+      }
       if (additional > 0) {
         parts.push(`${additional} untracked`);
       }
@@ -256,6 +267,7 @@ export async function activate(
       registry,
       {
         watchEnabled: configuration.get<boolean>('watchEnabled', true),
+        discoveryTimeoutSeconds: configuration.get<number>('discoveryTimeoutSeconds', 120),
         recoveryScanSeconds: configuration.get<number>(
           'recoveryScanSeconds',
           60
@@ -265,13 +277,19 @@ export async function activate(
           30
         )
       },
-      (nextSnapshot, nextMachineStatus, nextIsLeader) => {
-        snapshot = nextSnapshot;
-        machineStatus = nextMachineStatus;
+      (nextSnapshot, nextMachineStatus, nextIsLeader, nextDiscovery) => {
         isLeader = nextIsLeader;
-        liveProvider.updateCatalog(nextSnapshot, nextMachineStatus);
-        otherProvider.updateCatalog(nextSnapshot, nextMachineStatus);
-        sessionDetails.refresh();
+        if (discovery !== nextDiscovery) {
+          discovery = nextDiscovery;
+          void vscode.commands.executeCommand('setContext', 'cursorSessions.scanning', discovery === 'scanning');
+        }
+        if (snapshot !== nextSnapshot || machineStatus !== nextMachineStatus) {
+          snapshot = nextSnapshot;
+          machineStatus = nextMachineStatus;
+          liveProvider.updateCatalog(nextSnapshot, nextMachineStatus);
+          otherProvider.updateCatalog(nextSnapshot, nextMachineStatus);
+          sessionDetails.refresh();
+        }
         updateViewMessage();
       },
       log,
@@ -387,6 +405,9 @@ function registerCommands(
     vscode.commands.registerCommand('cursorSessions.refresh', async () => {
       await synchronizer.requestRefresh();
     }),
+    vscode.commands.registerCommand('cursorSessions.cancelDiscovery', () => {
+      synchronizer.cancelDiscovery();
+    }),
     vscode.commands.registerCommand(
       'cursorSessions.openWorkspace',
       async (node: SessionTreeNode) => {
@@ -433,8 +454,17 @@ function registerCommands(
         if (node?.kind !== 'session' || node.session === undefined) {
           return;
         }
+        const catalog = getSnapshot();
+        if (catalog?.provisional) {
+          void vscode.window.showInformationMessage('Wait for session discovery to finish before resuming.');
+          return;
+        }
+        const session = catalog?.sessions.find(item => item.catalogId === node.session?.catalogId);
+        if (!session) {
+          return;
+        }
         await resumeSessionInNewWindow(
-          node.session,
+          session,
           launchIntents,
           globalStoragePath
         );

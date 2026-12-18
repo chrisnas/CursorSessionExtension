@@ -6,6 +6,8 @@ import {
   computeStructuredKey,
   parsePlanDocument,
   planActivitiesFromTool,
+  planReferencesFromPrompt,
+  PlanScanner,
   comparePlansByRecency,
   planLastModifiedAt
 } from '../src/plans';
@@ -221,6 +223,183 @@ describe('Cursor plans', () => {
     expect(bound.every(plan => plan.bindingReason === 'ambiguous')).toBe(
       true
     );
+  });
+});
+
+describe('plan ownership and workspace evidence', () => {
+  const repo = workspaceFromRoots([String.raw`C:\repo`]);
+  const nested = workspaceFromRoots([String.raw`C:\repo\my src`]);
+  const uuid = 'f7a1468f-72a9-4c07-b773-aa0db6395576';
+  const plan: PlanInfo = {
+    catalogId: 'cursor:plan:example',
+    title: 'Example',
+    path: String.raw`C:\plans\my example.plan.md`,
+    markdown: '',
+    structuredKey: computeStructuredKey({ name: 'Example', todos: [] }),
+    workspace: workspaceFromRoots([]),
+    bindingEvidence: 'unavailable',
+    bindingReason: 'unbound'
+  };
+  const create = planActivitiesFromTool(
+    'creator', 'creator.jsonl', 'CreatePlan', { name: plan.title }, 1
+  );
+  const edit = planActivitiesFromTool(
+    'editor', 'editor.jsonl', 'edit_file_v2', { file_path: plan.path }, 2
+  );
+  const creator = sessionFixture('creator', repo, create);
+  const editor = sessionFixture('editor', nested, edit);
+
+  it('combines structured and explicit ownership and rejects disagreement', () => {
+    const conflict = bindPlans([plan], [creator, editor])[0]!;
+    expect(conflict.bindingReason).toBe('ambiguous');
+    expect(conflict.boundSessionId).toBeUndefined();
+    expect(conflict.workspaceInference).toBeUndefined();
+    const sameSession = sessionFixture('editor', nested, [
+      { ...create[0]!, nativeSessionId: 'editor' }, ...edit
+    ]);
+    expect(bindPlans([plan], [sameSession])[0]).toMatchObject({
+      boundSessionId: editor.catalogId,
+      bindingReason: 'explicit-path',
+      bindingEvidence: 'observed'
+    });
+  });
+
+  it('can disambiguate duplicate content by an independent explicit mutation', () => {
+    const other = { ...plan, catalogId: 'other', path: 'C:\\plans\\other.plan.md' };
+    const bound = bindPlans([plan, other], [creator, editor]);
+    expect(bound.find(item => item.path === plan.path)?.boundSessionId)
+      .toBe(editor.catalogId);
+    expect(bound.find(item => item.path === other.path)?.bindingReason)
+      .toBe('ambiguous');
+  });
+
+  it('ignores failed mutations, deletes, reads and mentions in write or patch bodies', () => {
+    const activities = [
+      ...planActivitiesFromTool('s', 's.jsonl', 'DeleteFile', { path: plan.path }, 3),
+      ...planActivitiesFromTool('s', 's.jsonl', 'ReadFile', { path: plan.path }, 4),
+      ...planActivitiesFromTool('s', 's.jsonl', 'Write', {
+        path: 'C:\\repo\\notes.md', content: plan.path
+      }, 5),
+      ...planActivitiesFromTool('s', 's.jsonl', 'ApplyPatch', {
+        patch: `*** Delete File: ${plan.path}\n*** Update File: C:\\notes.md\n+${plan.path}`
+      }, 6)
+    ];
+    expect(activities.map(item => item.kind)).toEqual(Array(4).fill('referenced'));
+    const session = sessionFixture('s', repo, [
+      ...activities,
+      ...planActivitiesFromTool('s', 's.jsonl', 'Write', { path: plan.path }, 7, false),
+      ...planActivitiesFromTool('s', 's.jsonl', 'CreatePlan', { name: plan.title }, 8, false)
+    ]);
+    const orphan = bindPlans([plan], [session])[0]!;
+    expect(orphan.bindingReason).toBe('unbound');
+    expect(orphan.workspaceInference).toBeUndefined();
+    expect(planLastModifiedAt(plan, [session])).toBe(0);
+  });
+
+  it('recognizes only actual patch targets as updates', () => {
+    const changes = planActivitiesFromTool('s', 's.jsonl', 'ApplyPatch', {
+      input: `*** Add File: ${plan.path}\n+See C:\\plans\\other.plan.md`
+    }, 1);
+    expect(changes).toMatchObject([
+      { kind: 'updated', planPath: plan.path },
+      { kind: 'referenced', planPath: 'C:\\plans\\other.plan.md' }
+    ]);
+  });
+
+  it('uses only a leading UUID comment as a session hint, without binding', () => {
+    const session = sessionFixture(uuid, repo, []);
+    const markdown = `\uFEFF<!-- ${uuid.toUpperCase()} -->\n# Title`;
+    const orphan = bindPlans([{ ...plan, markdown }], [session])[0]!;
+    expect(orphan.workspaceInference?.workspace).toEqual(repo);
+    expect(orphan.workspace).toBe(plan.workspace);
+    expect(orphan.boundSessionId).toBeUndefined();
+    expect(bindPlans([{ ...plan, markdown: `Text ${markdown}` }], [session])[0]
+      ?.workspaceInference).toBeUndefined();
+  });
+
+  it.each([
+    '[source](C:\\repo\\my src\\file.ts)',
+    '`C:/repo/my src/file.ts`',
+    'file:///c%3A/repo/my%20src/file.ts'
+  ])('infers the most specific known root from %s', markdown => {
+    const orphan = bindPlans([{ ...plan, markdown }], [
+      sessionFixture('s', repo, []), sessionFixture('t', nested, [])
+    ])[0]!;
+    expect(orphan.workspaceInference?.workspace).toEqual(nested);
+    expect(orphan.workspaceInference?.evidence).toHaveLength(1);
+    expect(orphan.workspace).toBe(plan.workspace);
+  });
+
+  it('uses prompt attachments for display only and deduplicates paths', () => {
+    const uri = 'file:///c%3A/plans/my%20example.plan.md';
+    const attachment = `<code_selection path="${uri}">`;
+    const references = planReferencesFromPrompt(
+      's', 's.jsonl', attachment, 5
+    );
+    expect(references).toMatchObject([{
+      kind: 'referenced', supportsWorkspaceInference: true, timestamp: 5
+    }]);
+    expect(planReferencesFromPrompt(
+      's', 's.jsonl', `${attachment} See ${plan.path}`, 5
+    )).toHaveLength(1);
+    const session = sessionFixture('s', repo, references);
+    const orphan = bindPlans([plan], [session])[0]!;
+    expect(orphan.workspaceInference?.workspace).toEqual(repo);
+    expect(orphan.bindingReason).toBe('unbound');
+    expect(orphan.workspace).toBe(plan.workspace);
+    expect(bindPlans([orphan], [editor, session])[0]?.workspaceInference)
+      .toBeUndefined();
+  });
+
+  it('accepts escaped paths but not relative names or malformed file URIs', () => {
+    const text = String.raw`C:\\plans\\one.plan.md /plans/two.plan.md
+      file:\/\/\/c%3A\/plans\/three.plan.md
+      file:///bad%ZZ.plan.md and relative.plan.md`;
+    const references = planReferencesFromPrompt('s', 's.jsonl', text, undefined);
+    expect(references.map(item => item.planPath?.toLowerCase())).toEqual([
+      'c:\\plans\\one.plan.md', '/plans/two.plan.md', 'c:\\plans\\three.plan.md'
+    ]);
+  });
+
+  it('declines conflicting signals, tied roots and partial path prefixes', () => {
+    const reference = planReferencesFromPrompt('s', 's.jsonl', plan.path, 1);
+    const root = sessionFixture(uuid, repo, []);
+    const child = sessionFixture('s', nested, reference);
+    const multi = workspaceFromRoots([...repo.roots, 'C:\\other']);
+    const file = '`C:\\repo\\src.ts`';
+    for (const [markdown, sessions] of [
+      [`<!-- ${uuid} -->`, [root, child]],
+      [file, [root, child]],
+      [file, [root, sessionFixture('multi', multi, [])]],
+      ['`C:\\repository\\file.ts`', [root]],
+      [`${file} [other](C:/repo/my src/file.ts)`, [root, sessionFixture('t', nested, [])]]
+    ] as const) {
+      expect(bindPlans([{ ...plan, markdown }], sessions)[0]?.workspaceInference)
+        .toBeUndefined();
+    }
+  });
+
+  it('preserves an observed workspace even when a prompt indicates another', () => {
+    const references = planReferencesFromPrompt('s', 's.jsonl', plan.path, 1);
+    const orphan = bindPlans(
+      [{ ...plan, workspace: nested }], [sessionFixture('s', repo, references)]
+    )[0]!;
+    expect(orphan.workspace).toBe(nested);
+    expect(orphan.workspaceInference).toBeUndefined();
+  });
+});
+
+describe('plan scan cancellation', () => {
+  it('propagates cancellation before and during enumeration', async () => {
+    const scanner = new PlanScanner(__dirname, {
+      maxSqliteRows: 100, maxValueBytes: 1024, maxTranscriptBytes: 1024
+    });
+    const controller = new AbortController();
+    const pending = scanner.scan(controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    await expect(scanner.scan(controller.signal)).rejects.toBe(controller.signal.reason);
+    await expect(scanner.scan()).resolves.toMatchObject({ complete: true });
   });
 });
 

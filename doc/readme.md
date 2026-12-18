@@ -174,7 +174,7 @@ The parser extracts only what this extension needs:
 - `CreatePlan` and `UpdatePlan` tool inputs;
 - explicit reads/writes/patches involving `*.plan.md`.
 
-Changed transcripts are processed incrementally. The cache remembers the last byte offset, completed-line aggregate, and unfinished trailing line. If a file is replaced or truncated, it is parsed again from scratch.
+Changed transcripts are processed incrementally. The cache remembers the last byte offset, completed-line aggregate, unfinished trailing line, and incomplete-read warnings. When a read exceeds its byte budget the reader samples complete records at both ends and reports the gap. Failed or aborted tool results invalidate matching plan mutations, including when the result arrives in a later append.
 
 ### Cursor Desktop SQLite
 
@@ -200,11 +200,13 @@ Cursor's schema is private and changes over time, so the reader probes capabilit
   - `composer.composerData`
 - `composerHeaders`
 
-Values and row counts are bounded by extension settings. Oversized or malformed values are skipped with warnings.
+Values and row counts are bounded by extension settings. A missing column in one table does not prevent reading the others. Malformed values and conflicting row/payload IDs are skipped with warnings.
+
+Workspace manifests are indexed even without an adjacent database. Explicit paths take precedence over a mapped workspace ID, then the database's local manifest. For uncertain placement, the tree can use a unique native ID, normalized project name, tool target, observed directory or prompt path. Inferred workspaces are labeled and used for grouping only, never as the session's resume target. Explicit multi-root workspaces are preserved.
 
 The synchronous SQLite API runs in a worker thread. A large profile therefore does not block the Cursor extension host while databases are scanned.
 
-Composer headers provide session ID, title, timestamps, workspace, model, mode, whether content exists, and—when supported by the installed Cursor schema—`isSubagent` and `subagentTypeName`. The reader capability-probes those optional columns. The extension intentionally does not hydrate conversation bubbles: on a large profile that requires a full KV scan and is unnecessary for this tree. Plan ownership and parent/child evidence come from agent transcripts.
+Composer headers provide session ID, title, timestamps, workspace, model, mode, archive status and conversation presence. The reader probes optional subagent columns and prefers `subagentInfo.parentComposerId` over transcript layout when nesting background agents. Missing parents and cycles do not hide sessions. Side chats stay separate; copied seed turns do not establish plan ownership. Conversation bubbles are not loaded.
 
 ### Plan files
 
@@ -240,16 +242,16 @@ Todo status is excluded because the original `CreatePlan` request does not carry
 
 ## Plan-to-session binding
 
-Cursor plan files do not store a Composer ID. Ownership is inferred from session activity.
+Ownership is inferred from session activity, independently of workspace placement.
 
 Binding follows deliberately conservative rules:
 
-1. An explicit plan path written by exactly one session is observed ownership.
-2. Otherwise, a plan whose structured front matter matches a `CreatePlan` or `UpdatePlan` request from exactly one session is corroborated ownership.
-3. If several sessions are candidates, the plan is marked ambiguous.
-4. If there is no candidate, the plan remains unbound.
+1. Collect successful edits to a unique plan path and `CreatePlan` or `UpdatePlan` requests matching a unique structured key. Reads, deletes and incidental mentions do not establish ownership.
+2. If different sessions supplied those signals, mark the owner ambiguous, even if one session edited the exact file.
+3. For one owner, an explicit edit is observed evidence; a structured match alone is corroborated evidence.
+4. Without a unique owner the plan remains unbound.
 
-A plan bound to a session is placed directly under that session's workspace as a sibling of all sessions. Ambiguous plans and plans with no known workspace appear under `Unassigned Plans`.
+A plan is a sibling of sessions in its workspace. For plans without an owner, a leading UUID comment, explicit user prompt reference, Markdown link, inline path or file URI can suggest a workspace. All matching hints must agree. Hover to see the evidence. Plans without a placement appear under `Unassigned Plans`.
 
 The extension never guesses between multiple candidates.
 
@@ -327,7 +329,9 @@ Cursor commits to state.vscdb-wal
 
 Stable `TreeItem.id` values preserve expansion and selection across tree refreshes.
 
-If a SQLite source is temporarily busy or replaced during a scan, that source's last valid result remains in the catalog and a warning is recorded. A partial failure does not blank the tree.
+On a cold start the leader shows preliminary session batches while scanning. Resume waits for the reconciled catalog. Only the final snapshot is shared with other windows. Subsequent scans keep the previous tree visible. Use **Cancel Cursor Session Discovery** in the leader's view toolbar to stop a scan. Cancellation, timeout and leadership loss discard the preview and do not replace the shared snapshot. Use Refresh to retry.
+
+Incomplete scans report warnings. The reader can retain cached data for unreadable transcripts or missing SQLite entries while still accepting updates from unaffected sources.
 
 ### Shared snapshot
 
@@ -479,6 +483,9 @@ Available settings:
 - `cursorSessions.recoveryScanSeconds`
   - Default: `60`
   - Full safety-scan interval.
+- `cursorSessions.discoveryTimeoutSeconds`
+  - Default: `120` (5–1800 seconds).
+  - Time budget per catalog scan. Increase this if discovery times out on a large profile.
 - `cursorSessions.experimentalIdeResume`
   - Default: `true`
   - Enables `composer.openComposer`.
@@ -528,7 +535,7 @@ npm run package
 This creates a file similar to:
 
 ```text
-cursor-session-explorer-0.1.14.vsix
+cursor-session-explorer-0.1.15.vsix
 ```
 
 Install it:

@@ -257,7 +257,7 @@ export class SessionTreeProvider
       'checklist',
       new vscode.ThemeColor('cursorSessions.plan')
     );
-    item.description =
+    const binding =
       owner === undefined
         ? `Plan · ${
             plan.bindingReason === 'ambiguous'
@@ -265,6 +265,7 @@ export class SessionTreeProvider
               : 'Unbound'
           }`
         : `Plan · ${owner.title}`;
+    item.description = plan.workspaceInference ? `${binding} · inferred workspace` : binding;
     item.tooltip = planTooltip(plan, owner);
     return item;
   }
@@ -479,52 +480,31 @@ function createWorkspaceNode(
 function createSessionNodes(
   sessions: readonly SessionInfo[]
 ): SessionTreeNode[] {
-  const sessionIds = new Set(sessions.map(session => session.catalogId));
-  const childrenByParent = new Map<string, SessionInfo[]>();
+  // Allocate before attaching so descendants can arrive before their parents.
+  const nodes = new Map<string, SessionTreeNode>();
+  const children = new Map<string, SessionTreeNode[]>();
   for (const session of sessions) {
-    if (
-      session.sessionKind !== 'subagent' ||
-      session.parentSessionId === undefined ||
-      !sessionIds.has(session.parentSessionId)
-    ) {
-      continue;
-    }
-    const children =
-      childrenByParent.get(session.parentSessionId) ?? [];
-    children.push(session);
-    childrenByParent.set(session.parentSessionId, children);
+    const nested: SessionTreeNode[] = [];
+    children.set(session.catalogId, nested);
+    nodes.set(session.catalogId, new SessionTreeNode(
+      'session',
+      `session:${session.catalogId}`,
+      session.title,
+      session.workspace,
+      session,
+      undefined,
+      [session],
+      [],
+      nested
+    ));
   }
-
-  return sessions
-    .filter(
-      session =>
-        session.sessionKind !== 'subagent' ||
-        session.parentSessionId === undefined ||
-        !sessionIds.has(session.parentSessionId)
-    )
-    .map(session =>
-      createSessionNode(
-        session,
-        childrenByParent.get(session.catalogId) ?? []
-      )
-    );
-}
-
-function createSessionNode(
-  session: SessionInfo,
-  subagents: readonly SessionInfo[]
-): SessionTreeNode {
-  return new SessionTreeNode(
-    'session',
-    `session:${session.catalogId}`,
-    session.title,
-    session.workspace,
-    session,
-    undefined,
-    [session, ...subagents],
-    [],
-    subagents.map(subagent => createSessionNode(subagent, []))
-  );
+  const roots: SessionTreeNode[] = [];
+  for (const session of sessions) {
+    const siblings = session.sessionKind === 'subagent' && session.parentSessionId
+      ? children.get(session.parentSessionId) : undefined;
+    (siblings ?? roots).push(nodes.get(session.catalogId)!);
+  }
+  return roots;
 }
 
 function createPlanNode(plan: PlanInfo): SessionTreeNode {
@@ -749,15 +729,16 @@ export function buildWorkspaceGroups(snapshot: CatalogSnapshot): {
 } {
   const groups = new Map<string, WorkspaceGroup>();
   for (const session of snapshot.sessions) {
-    let group = groups.get(session.workspace.key);
+    const workspace = session.workspaceInference?.workspace ?? session.workspace;
+    let group = groups.get(workspace.key);
     if (group === undefined) {
       group = {
-        workspace: session.workspace,
+        workspace,
         sessions: [],
         plans: [],
         latestActivity: 0
       };
-      groups.set(session.workspace.key, group);
+      groups.set(workspace.key, group);
     }
     group.sessions.push(session);
     group.latestActivity = Math.max(
@@ -768,19 +749,20 @@ export function buildWorkspaceGroups(snapshot: CatalogSnapshot): {
 
   const unassignedPlans: PlanInfo[] = [];
   for (const plan of snapshot.plans) {
-    if (plan.workspace.kind !== 'normal') {
+    const workspace = plan.workspaceInference?.workspace ?? plan.workspace;
+    if (workspace.kind !== 'normal') {
       unassignedPlans.push(plan);
       continue;
     }
-    let group = groups.get(plan.workspace.key);
+    let group = groups.get(workspace.key);
     if (group === undefined) {
       group = {
-        workspace: plan.workspace,
+        workspace,
         sessions: [],
         plans: [],
         latestActivity: 0
       };
-      groups.set(plan.workspace.key, group);
+      groups.set(workspace.key, group);
     }
     group.plans.push(plan);
     group.latestActivity = Math.max(
@@ -931,6 +913,9 @@ export function sessionDescription(
   subagentCount: number
 ): string {
   const parts: string[] = [];
+  if (session.subagentType?.toLowerCase() === 'side-chat') {
+    parts.push('Side chat');
+  }
   if (session.sessionKind === 'subagent') {
     parts.push(session.subagentType ?? 'subagent');
   } else if (session.mode !== undefined) {
@@ -941,6 +926,9 @@ export function sessionDescription(
   }
   if (session.lastActivity !== undefined) {
     parts.push(relativeTime(session.lastActivity));
+  }
+  if (session.workspaceInference) {
+    parts.push('inferred workspace');
   }
   if (subagentCount > 0) {
     parts.push(
@@ -1020,8 +1008,12 @@ function sessionTooltip(
       ? session.subagentType === undefined
         ? 'Subagent'
         : `Subagent (${session.subagentType})`
-      : 'Main session'
+      : session.subagentType?.toLowerCase() === 'side-chat' ? 'Side chat' : 'Main session'
   );
+  if (session.workspaceInference) {
+    tooltip.appendMarkdown('\n\nInferred workspace (display only): ');
+    tooltip.appendText(session.workspaceInference.evidence.join(', '));
+  }
   if (parent !== undefined) {
     tooltip.appendMarkdown('\n\nParent: ');
     tooltip.appendText(`${parent.title} (${parent.nativeId})`);
@@ -1082,6 +1074,10 @@ function planTooltip(
   if (owner !== undefined) {
     tooltip.appendMarkdown('\n\nOwning session: ');
     tooltip.appendText(`${owner.title} (${owner.nativeId})`);
+  }
+  if (plan.workspaceInference) {
+    tooltip.appendMarkdown('\n\nInferred workspace (display only): ');
+    tooltip.appendText(plan.workspaceInference.evidence.join('; '));
   }
   return tooltip;
 }

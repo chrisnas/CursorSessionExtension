@@ -1,195 +1,168 @@
-import { open, readdir, stat } from 'node:fs/promises';
+import { open, readdir, stat, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import type {
   DiscoveryLimits,
-  PlanActivity,
   SessionInfo,
   SourceResult
 } from './model';
-import { planActivitiesFromTool } from './plans';
 import {
-  asArray,
-  asString,
+  maxEvidencePaths,
+  TranscriptSummary,
+  type TranscriptSource
+} from './transcriptSummary';
+import {
   errorMessage,
-  firstString,
-  firstValue,
-  isMissingPath,
   isRecord,
   maximum,
   minimum,
   parseTimestamp,
   preview,
   stableHash,
-  timestampFrom,
   uniqueCaseInsensitive
 } from './util';
 import {
   decodeCursorProjectName,
-  extractWorkspaceRoots,
   workspaceFromRoots
 } from './workspace';
-
-type TranscriptLayout = 'flat' | 'nested-main' | 'child';
-
-interface TranscriptSource {
-  path: string;
-  projectKey: string;
-  nativeId: string;
-  layout: TranscriptLayout;
-  parentId?: string;
-}
-
-interface TranscriptSummary {
-  title?: string;
-  workspaceRoots: string[];
-  startedAt?: number;
-  lastActivity?: number;
-  model?: string;
-  mode?: string;
-  hasContent: boolean;
-  planActivities: PlanActivity[];
-}
 
 interface TranscriptCacheEntry {
   size: number;
   mtimeMs: number;
+  suffix: Buffer;
   base: TranscriptSummary;
-  tail: Buffer;
+  // Undefined means the unfinished record was too long or began in a gap.
+  tail: Buffer | undefined;
   snapshot: TranscriptSummary;
 }
 
 export class TranscriptCatalogReader {
-  private readonly cache = new Map<string, TranscriptCacheEntry>();
-  private readonly decodedProjects = new Map<
-    string,
-    string | undefined
-  >();
+  private readonly _cache = new Map<string, TranscriptCacheEntry>();
 
   public constructor(
-    private readonly projectsRoot: string,
-    private readonly limits: DiscoveryLimits
+    private readonly _projectsRoot: string,
+    private readonly _limits: DiscoveryLimits
   ) {}
 
-  public async scan(): Promise<SourceResult<SessionInfo>> {
+  public async scan(
+    signal?: AbortSignal,
+    onProgress?: (sessions: SessionInfo[]) => void
+  ): Promise<SourceResult<SessionInfo>> {
+    signal?.throwIfAborted();
     const warnings: string[] = [];
-    const discovery = await this.discover(warnings);
-    const sources = discovery.sources;
-    let complete = discovery.complete;
+    const failedDirectories = new Set<string>();
+    const sources = await this.discover(warnings, failedDirectories, signal);
+    signal?.throwIfAborted();
     const activePaths = new Set(sources.map(item => fileKey(item.path)));
-    for (const key of [...this.cache.keys()]) {
+    for (const [key, cached] of this._cache) {
       if (!activePaths.has(key)) {
-        this.cache.delete(key);
+        let directory = path.dirname(key);
+        while (directory !== path.dirname(directory) && !failedDirectories.has(directory)) {
+          directory = path.dirname(directory);
+        }
+        if (failedDirectories.has(directory)) {
+          sources.push(cached.snapshot.source);
+        } else if (warnings.length === 0) {
+          this._cache.delete(key);
+        }
       }
     }
 
-    const parsed: Array<{
-      source: TranscriptSource;
-      summary: TranscriptSummary;
-    }> = [];
-    for (const source of sources) {
-      const result = await this.read(source, warnings);
-      complete &&= result.complete;
-      if (result.summary !== undefined) {
-        parsed.push({ source, summary: result.summary });
-      }
-    }
-
-    const mainByKey = new Map<
-      string,
-      { source: TranscriptSource; summary: TranscriptSummary }
-    >();
-    const childrenByKey = new Map<
-      string,
-      Array<{ source: TranscriptSource; summary: TranscriptSummary }>
-    >();
-
-    for (const item of parsed) {
-      const native = item.source.parentId ?? item.source.nativeId;
-      const key = sessionKey(item.source.projectKey, native);
-      if (item.source.layout === 'child') {
-        const children = childrenByKey.get(key) ?? [];
-        children.push(item);
-        childrenByKey.set(key, children);
-      } else {
-        mainByKey.set(key, item);
-      }
-    }
-
-    const allKeys = new Set([...mainByKey.keys(), ...childrenByKey.keys()]);
+    const groups = new Map<string, TranscriptSource[]>();
     const nativeCounts = new Map<string, number>();
-    for (const key of allKeys) {
-      const nativeId = splitSessionKey(key).nativeId;
-      nativeCounts.set(
-        nativeId.toLocaleUpperCase(),
-        (nativeCounts.get(nativeId.toLocaleUpperCase()) ?? 0) + 1
-      );
+    for (const source of sources) {
+      const native = source.parentId ?? source.nativeId;
+      const key = sessionKey(source.projectKey, native);
+      let group = groups.get(key);
+      if (!group) {
+        group = [];
+        groups.set(key, group);
+        const id = native.toLocaleUpperCase();
+        nativeCounts.set(id, (nativeCounts.get(id) ?? 0) + 1);
+      }
+      group.push(source);
     }
 
+    const decodedProjects = new Map<string, string | undefined>();
     const sessions: SessionInfo[] = [];
-    for (const key of [...allKeys].sort()) {
+    let reported = 0;
+    for (const [key, group] of groups) {
       const { projectKey, nativeId } = splitSessionKey(key);
-      const main = mainByKey.get(key);
-      const children = childrenByKey.get(key) ?? [];
-      const summaries = [
-        ...(main === undefined ? [] : [main]),
-        ...children
-      ];
-      const workspaceRoots = uniqueCaseInsensitive(
-        summaries.flatMap(item => item.summary.workspaceRoots)
-      );
-      if (workspaceRoots.length === 0) {
-        let decoded = this.decodedProjects.get(projectKey);
-        if (!this.decodedProjects.has(projectKey)) {
-          decoded = await decodeCursorProjectName(projectKey);
-          this.decodedProjects.set(projectKey, decoded);
+      const summaries: TranscriptSummary[] = [];
+      let lastWrite: number | undefined;
+      for (const source of group) {
+        signal?.throwIfAborted();
+        const key = fileKey(source.path);
+        const entry = activePaths.has(key)
+          ? await this.read(source, warnings, signal)
+          : this._cache.get(key);
+        if (!entry) {
+          continue;
         }
-        if (decoded !== undefined) {
-          workspaceRoots.push(decoded);
+        if (warnings.length < 100) {
+          warnings.push(...entry.snapshot.warnings);
         }
+        lastWrite = maximum(lastWrite, entry.mtimeMs);
+        summaries.push(entry.snapshot);
       }
-      const workspace = workspaceFromRoots(workspaceRoots);
+      if (!summaries.length) {
+        continue;
+      }
+      const main = summaries.find(item => item.source.layout === 'nested-main') ??
+        summaries.find(item => item.source.layout === 'flat');
+      const children = summaries.filter(item => item.source.layout === 'child');
+      const explicit = uniqueCaseInsensitive(
+        main ? [...main.workspaceRoots] : children.flatMap(item => [...item.workspaceRoots])
+      );
+      const evidence = (field: 'observedRoots' | 'toolPaths' | 'promptPaths') =>
+        uniqueCaseInsensitive(summaries.flatMap(item => [...item[field]])).slice(0, maxEvidencePaths);
+      const observed = evidence('observedRoots');
+      if (!explicit.length && !decodedProjects.has(projectKey)) {
+        decodedProjects.set(projectKey, await decodeCursorProjectName(projectKey));
+      }
+      const decoded = decodedProjects.get(projectKey);
+      // An incidental cwd (even if unique) can be a tool's working directory.
+      // Keep it as evidence, never as a target for automatic resume.
+      const workspace = workspaceFromRoots(explicit.length ? explicit : decoded ? [decoded] : []);
       const scoped =
         (nativeCounts.get(nativeId.toLocaleUpperCase()) ?? 0) > 1;
       const catalogId = scoped
         ? `cursor:${nativeId}:project:${stableHash(projectKey, 12)}`
         : `cursor:${nativeId}`;
-      const activities = summaries
-        .flatMap(item => item.summary.planActivities)
+      const ordered = main ? [main, ...children] : children;
+      const activities = ordered
+        .flatMap(item => item.planActivities)
         .map(activity => ({ ...activity, nativeSessionId: nativeId }));
-      const title =
-        main?.summary.title ??
-        children.find(item => item.summary.title !== undefined)?.summary
-          .title ??
-        nativeId;
+      const title = ordered.find(item => item.title)?.title ?? nativeId;
+      const lastEvent = ordered.reduce<number | undefined>(
+        (current, item) => maximum(current, item.lastActivity), undefined
+      );
       sessions.push({
         catalogId,
         nativeId,
         title: preview(title, 160) || nativeId,
         sessionKind: 'main',
         workspace,
-        startedAt: summaries.reduce<number | undefined>(
-          (current, item) => minimum(current, item.summary.startedAt),
+        startedAt: ordered.reduce<number | undefined>(
+          (current, item) => minimum(current, item.startedAt),
           undefined
         ),
-        lastActivity: summaries.reduce<number | undefined>(
-          (current, item) => maximum(current, item.summary.lastActivity),
-          undefined
-        ),
-        transcriptPaths: summaries.map(item => item.source.path),
+        lastActivity: lastEvent ?? lastWrite,
+        transcriptPaths: ordered.map(item => item.source.path),
         selectedInStore: false,
-        hasContent: summaries.some(item => item.summary.hasContent),
-        model:
-          main?.summary.model ??
-          children.find(item => item.summary.model !== undefined)?.summary
-            .model,
-        mode:
-          main?.summary.mode ??
-          children.find(item => item.summary.mode !== undefined)?.summary
-            .mode,
+        hasContent: ordered.some(item => item.hasContent),
+        model: ordered.find(item => item.model)?.model,
+        mode: ordered.find(item => item.mode)?.mode,
         planActivities: activities,
         metadata: {
           'cursor.source': 'agent-transcript',
           'cursor.projectKey': projectKey,
+          'cursor.workspaceResolution': explicit.length ? 'explicit-workspace-roots' : undefined,
+          'cursor.observedRoots': JSON.stringify(observed),
+          'cursor.toolPaths': JSON.stringify(evidence('toolPaths')),
+          'cursor.promptPaths': JSON.stringify(evidence('promptPaths')),
+          'cursor.timestampProvenance': lastEvent === undefined
+            ? 'derived-file-last-write-time' : undefined,
           'cursor.childTranscriptCount': children.length.toString(),
           'cursor.childSessionIds':
             children.length === 0
@@ -199,51 +172,62 @@ export class TranscriptCatalogReader {
                   .join(',')
         }
       });
+      if ((onProgress && !reported) || sessions.length - reported >= 32) {
+        signal?.throwIfAborted();
+        onProgress?.(sessions.slice(reported));
+        reported = sessions.length;
+        await setImmediate();
+      }
     }
 
+    signal?.throwIfAborted();
+    if (sessions.length > reported) {
+      onProgress?.(sessions.slice(reported));
+      signal?.throwIfAborted();
+    }
     return {
       items: sessions.sort(compareSessions),
       warnings,
-      complete
+      complete: warnings.length === 0
     };
   }
 
-  private async discover(warnings: string[]): Promise<{
-    sources: TranscriptSource[];
-    complete: boolean;
-  }> {
-    let complete = true;
-    let projects;
-    try {
-      projects = await readdir(this.projectsRoot, { withFileTypes: true });
-    } catch (error) {
-      if (isMissingPath(error)) {
-        return { sources: [], complete: true };
+  private async discover(
+    warnings: string[],
+    failedDirectories: Set<string>,
+    signal?: AbortSignal
+  ): Promise<TranscriptSource[]> {
+    const enumerate = async (directory: string, optional = true) => {
+      signal?.throwIfAborted();
+      try {
+        return await readdir(directory, { withFileTypes: true });
+      } catch (error) {
+        if (!optional || !isRecord(error) || error['code'] !== 'ENOENT') {
+          failedDirectories.add(fileKey(directory));
+          if (warnings.length < 100) {
+            warnings.push(
+              `Could not enumerate transcript directory '${directory}': ${errorMessage(error)}`
+            );
+          }
+        }
+        return [];
       }
-      warnings.push(
-        `Could not enumerate Cursor projects: ${errorMessage(error)}`
-      );
-      return { sources: [], complete: false };
-    }
+    };
 
+    const projects = await enumerate(this._projectsRoot);
     const mains = new Map<string, TranscriptSource>();
     const children: TranscriptSource[] = [];
     let fileCount = 0;
-    for (const project of projects) {
+    projectsLoop: for (const project of projects) {
       if (!project.isDirectory() || project.isSymbolicLink()) {
         continue;
       }
       const transcriptRoot = path.join(
-        this.projectsRoot,
+        this._projectsRoot,
         project.name,
         'agent-transcripts'
       );
-      let entries;
-      try {
-        entries = await readdir(transcriptRoot, { withFileTypes: true });
-      } catch {
-        continue;
-      }
+      const entries = await enumerate(transcriptRoot);
 
       for (const entry of entries) {
         if (
@@ -259,7 +243,13 @@ export class TranscriptCatalogReader {
             layout: 'flat'
           };
           mains.set(sessionKey(project.name, nativeId), source);
-          fileCount++;
+          if (++fileCount >= 100_000) {
+            break projectsLoop;
+          }
+          if (fileCount % 1024 === 0) {
+            await setImmediate();
+            signal?.throwIfAborted();
+          }
         }
       }
 
@@ -274,20 +264,7 @@ export class TranscriptCatalogReader {
           transcriptRoot,
           sessionDirectory.name
         );
-        let sessionEntries;
-        try {
-          sessionEntries = await readdir(directoryPath, {
-            withFileTypes: true
-          });
-        } catch (error) {
-          if (!isMissingPath(error)) {
-            warnings.push(
-              `Could not enumerate transcript directory '${directoryPath}': ${errorMessage(error)}`
-            );
-            complete = false;
-          }
-          continue;
-        }
+        const sessionEntries = await enumerate(directoryPath, false);
 
         const mainName = `${sessionDirectory.name}.jsonl`;
         const nestedMain = sessionEntries.find(
@@ -305,24 +282,17 @@ export class TranscriptCatalogReader {
             nativeId: sessionDirectory.name,
             layout: 'nested-main'
           });
-          fileCount++;
+          if (++fileCount >= 100_000) {
+            break projectsLoop;
+          }
         }
 
-        const subagentsPath = path.join(directoryPath, 'subagents');
-        let subagents;
-        try {
-          subagents = await readdir(subagentsPath, {
-            withFileTypes: true
-          });
-        } catch (error) {
-          if (!isMissingPath(error)) {
-            warnings.push(
-              `Could not enumerate subagent transcripts '${subagentsPath}': ${errorMessage(error)}`
-            );
-            complete = false;
-          }
+        const folder = sessionEntries.find(item => item.name.toLowerCase() === 'subagents');
+        if (folder === undefined || folder.isSymbolicLink()) {
           continue;
         }
+        const subagentsPath = path.join(directoryPath, folder.name);
+        const subagents = await enumerate(subagentsPath, false);
         for (const child of subagents) {
           if (
             child.isFile() &&
@@ -336,332 +306,145 @@ export class TranscriptCatalogReader {
               parentId: sessionDirectory.name,
               layout: 'child'
             });
-            fileCount++;
+            if (++fileCount >= 100_000) {
+              break projectsLoop;
+            }
           }
         }
       }
-
-      if (fileCount > 100_000) {
-        warnings.push(
-          'Transcript discovery stopped at 100,000 files to protect the extension host.'
-        );
-        complete = false;
-        break;
-      }
     }
 
-    return {
-      sources: [...mains.values(), ...children].sort((left, right) =>
-        left.path.localeCompare(right.path, undefined, {
-          sensitivity: 'base'
-        })
-      ),
-      complete
-    };
+    if (fileCount >= 100_000) {
+      warnings.push(
+        'Transcript discovery stopped at 100,000 files to protect the extension host.'
+      );
+    }
+    return [...mains.values(), ...children];
   }
 
   private async read(
     source: TranscriptSource,
-    warnings: string[]
-  ): Promise<{
-    summary: TranscriptSummary | undefined;
-    complete: boolean;
-  }> {
-    let info;
-    try {
-      info = await stat(source.path);
-    } catch (error) {
-      warnings.push(
-        `Could not stat transcript '${source.path}': ${errorMessage(error)}`
-      );
-      return {
-        summary: this.cache.get(fileKey(source.path))?.snapshot,
-        complete: false
-      };
-    }
-
+    warnings: string[],
+    signal?: AbortSignal
+  ): Promise<TranscriptCacheEntry | undefined> {
     const key = fileKey(source.path);
-    const cached = this.cache.get(key);
-    if (
-      cached !== undefined &&
-      cached.size === info.size &&
-      cached.mtimeMs === info.mtimeMs
-    ) {
-      return { summary: cached.snapshot, complete: true };
+    const cached = this._cache.get(key);
+    try {
+      const { size, mtimeMs } = await stat(source.path);
+      if (cached && cached.size === size && cached.mtimeMs === mtimeMs) {
+        return cached;
+      }
+      const handle = await open(source.path, 'r');
+      try {
+        const entry = await this.parse(handle, source, size, mtimeMs, cached, signal);
+        signal?.throwIfAborted();
+        this._cache.set(key, entry);
+        return entry;
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (warnings.length < 100) {
+        warnings.push(`Could not read transcript '${source.path}': ${errorMessage(error)}`);
+      }
+      return cached;
     }
+  }
 
-    let base: TranscriptSummary;
-    let tail: Buffer;
+  private async parse(
+    handle: FileHandle,
+    source: TranscriptSource,
+    size: number,
+    mtimeMs: number,
+    cached?: TranscriptCacheEntry,
+    signal?: AbortSignal
+  ): Promise<TranscriptCacheEntry> {
+    const limit = Math.max(0, this._limits.maxTranscriptBytes);
+    // Check a small overlap before treating growth as an append (files can rotate).
+    const previous = cached && size > cached.size &&
+      (await this.readRange(handle, cached.size - cached.suffix.length, cached.suffix.length))
+        .equals(cached.suffix) ? cached : undefined;
+    const offset = previous?.size ?? 0;
+    const base = previous ? previous.base.clone() : new TranscriptSummary(source);
+    let tail = previous ? previous.tail : Buffer.alloc(0);
     let bytes: Buffer;
-    let complete = true;
-    const delta = cached === undefined ? 0 : info.size - cached.size;
-    if (
-      cached !== undefined &&
-      delta > 0 &&
-      delta <= this.limits.maxTranscriptBytes
-    ) {
-      base = cloneSummary(cached.base);
-      tail = cached.tail;
-      bytes = await readRange(
-        source.path,
-        cached.size,
-        delta
+    if (size - offset > limit) {
+      base.warnings.add(
+        `Transcript '${source.path}' exceeded ${limit} bytes; only a bounded prefix and tail were read.`
       );
+      // Reserve a delimiter byte on the tail side when possible.
+      const prefixLength = Math.max(0, Math.floor((limit - 1) / 2));
+      const prefix = await this.readRange(handle, offset, prefixLength);
+      await this.applyRecords(base, tail, prefix, signal);
+
+      // Never join a partial prefix line to the unrelated suffix.
+      tail = undefined;
+      const tailLength = limit - prefixLength;
+      bytes = await this.readRange(handle, size - tailLength, tailLength);
     } else {
-      base = emptySummary();
-      tail = Buffer.alloc(0);
-      const maximum = this.limits.maxTranscriptBytes;
-      const offset = Math.max(0, info.size - maximum);
-      bytes = await readRange(source.path, offset, info.size - offset);
-      if (offset > 0) {
-        const firstLine = bytes.indexOf(0x0a);
-        bytes =
-          firstLine >= 0 ? bytes.subarray(firstLine + 1) : Buffer.alloc(0);
-        warnings.push(
-          `Transcript '${source.path}' exceeded ${maximum} bytes; only its newest complete records were read.`
-        );
-        complete = false;
-      }
+      bytes = await this.readRange(handle, offset, size - offset);
     }
+    const suffix = Buffer.from(bytes.subarray(-64));
+    tail = await this.applyRecords(base, tail, bytes, signal);
+    // A valid final record without a newline is visible immediately. Its effects
+    // (including parse warnings) are speculative until a later append seals it.
+    let snapshot = base;
+    if (tail?.length) {
+      snapshot = base.clone();
+      snapshot.applyLine(tail);
+    }
+    if (cached && snapshot.warnings.size && !snapshot.hasContent && cached.snapshot.hasContent) {
+      const warnings = snapshot.warnings;
+      snapshot = cached.snapshot.clone();
+      snapshot.warnings = new Set([...snapshot.warnings, ...warnings]);
+    }
+    return { size, mtimeMs, suffix, base, tail, snapshot };
+  }
 
-    const combined = Buffer.concat([tail, bytes]);
+  private async applyRecords(
+    summary: TranscriptSummary,
+    tail: Buffer | undefined,
+    bytes: Buffer,
+    signal?: AbortSignal
+  ): Promise<Buffer | undefined> {
     let start = 0;
-    for (let index = 0; index < combined.length; index++) {
-      if (combined[index] !== 0x0a) {
-        continue;
+    if (tail === undefined) {
+      start = bytes.indexOf(0x0a) + 1;
+      if (start === 0) {
+        return undefined;
       }
-      if (index - start <= this.limits.maxValueBytes) {
-        applyLine(
-          combined.subarray(start, index).toString('utf8'),
-          source,
-          base,
-          warnings
-        );
+    } else if (tail.length) {
+      bytes = Buffer.concat([tail, bytes]);
+    }
+    const limit = this._limits.maxValueBytes;
+    let lines = 0;
+    for (;;) {
+      if (++lines % 256 === 0) {
+        await setImmediate();
+      }
+      signal?.throwIfAborted();
+      const newline = bytes.indexOf(0x0a, start);
+      const end = newline < 0 ? bytes.length : newline;
+      if (end - start > limit) {
+        summary.warnings.add(`Ignored an oversized JSONL record in '${summary.source.path}'.`);
+        if (newline < 0) {
+          return undefined;
+        }
+      } else if (newline < 0) {
+        return Buffer.from(bytes.subarray(start));
       } else {
-        warnings.push(
-          `Ignored an oversized JSONL record in '${source.path}'.`
-        );
-        complete = false;
+        summary.applyLine(bytes.subarray(start, end));
       }
-      start = index + 1;
-    }
-    let nextTail = combined.subarray(start);
-    if (nextTail.length > this.limits.maxValueBytes) {
-      warnings.push(
-        `Ignored an oversized unfinished JSONL record in '${source.path}'.`
-      );
-      nextTail = Buffer.alloc(0);
-      complete = false;
-    }
-    const snapshot = cloneSummary(base);
-    if (nextTail.length > 0) {
-      applyLine(nextTail.toString('utf8'), source, snapshot, warnings);
-    }
-    if (snapshot.lastActivity === undefined) {
-      snapshot.lastActivity = info.mtimeMs;
-    }
-
-    this.cache.set(key, {
-      size: info.size,
-      mtimeMs: info.mtimeMs,
-      base,
-      tail: Buffer.from(nextTail),
-      snapshot
-    });
-    return { summary: snapshot, complete };
-  }
-}
-
-function applyLine(
-  line: string,
-  source: TranscriptSource,
-  summary: TranscriptSummary,
-  warnings: string[]
-): void {
-  const trimmed = line.trim();
-  if (trimmed.length === 0) {
-    return;
-  }
-
-  let row: unknown;
-  try {
-    row = JSON.parse(trimmed) as unknown;
-  } catch {
-    if (warnings.length < 100) {
-      warnings.push(`Ignored malformed JSONL record in '${source.path}'.`);
-    }
-    return;
-  }
-  if (!isRecord(row)) {
-    return;
-  }
-
-  summary.workspaceRoots = uniqueCaseInsensitive([
-    ...summary.workspaceRoots,
-    ...extractWorkspaceRoots(row)
-  ]);
-  const message = isRecord(row['message']) ? row['message'] : row;
-  const timestamp =
-    timestampFrom(
-      row,
-      'timestamp',
-      'createdAt',
-      'created_at',
-      'updatedAt',
-      'updated_at'
-    ) ??
-    timestampFrom(
-      message,
-      'timestamp',
-      'createdAt',
-      'created_at',
-      'updatedAt',
-      'updated_at'
-    );
-  summary.startedAt = minimum(summary.startedAt, timestamp);
-  summary.lastActivity = maximum(summary.lastActivity, timestamp);
-  summary.model ??=
-    firstString(row, 'model', 'modelName', 'model_name') ??
-    firstString(message, 'model', 'modelName', 'model_name');
-  summary.mode ??=
-    firstString(row, 'mode', 'composerMode', 'composer_mode') ??
-    firstString(message, 'mode', 'composerMode', 'composer_mode');
-
-  const role = firstString(row, 'role')?.toLocaleLowerCase();
-  const content = firstValue(message, 'content', 'blocks');
-  const blocks =
-    typeof content === 'string'
-      ? [{ type: 'text', text: content }]
-      : asArray(content);
-
-  if (role === 'user') {
-    const prompt = normalizePrompt(
-      blocks
-        .map(block => contentText(block))
-        .filter((item): item is string => item !== undefined)
-        .join('\n')
-    );
-    if (prompt.length > 0) {
-      summary.title ??= preview(prompt, 160);
-      summary.hasContent = true;
+      start = newline + 1;
     }
   }
 
-  if (role === 'assistant') {
-    for (const block of blocks) {
-      if (!isRecord(block)) {
-        continue;
-      }
-      const type = firstString(block, 'type')?.toLocaleLowerCase();
-      if (
-        type !== 'tool_use' &&
-        type !== 'tool-call' &&
-        type !== 'tool_call'
-      ) {
-        const text = contentText(block);
-        summary.hasContent ||= text !== undefined && text.length > 0;
-        continue;
-      }
-      const toolName = firstString(
-        block,
-        'name',
-        'toolName',
-        'tool_name'
-      );
-      const input = firstValue(
-        block,
-        'input',
-        'arguments',
-        'toolInput',
-        'tool_input'
-      );
-      summary.planActivities.push(
-        ...planActivitiesFromTool(
-          source.parentId ?? source.nativeId,
-          source.path,
-          toolName,
-          input,
-          timestamp,
-          true
-        )
-      );
-      summary.hasContent = true;
-    }
-  }
-
-  const directToolName = firstString(
-    row,
-    'toolName',
-    'tool_name',
-    'name'
-  );
-  const directInput = firstValue(
-    row,
-    'toolInput',
-    'tool_input',
-    'input',
-    'arguments'
-  );
-  if (
-    directToolName !== undefined &&
-    directInput !== undefined &&
-    role !== 'assistant'
-  ) {
-    summary.planActivities.push(
-      ...planActivitiesFromTool(
-        source.parentId ?? source.nativeId,
-        source.path,
-        directToolName,
-        directInput,
-        timestamp,
-        !isFailed(row)
-      )
-    );
-  }
-}
-
-function contentText(value: unknown): string | undefined {
-  if (typeof value === 'string') {
-    return value;
-  }
-  if (!isRecord(value)) {
-    return undefined;
-  }
-  return firstString(value, 'text', 'content', 'value');
-}
-
-function normalizePrompt(value: string): string {
-  let result = value
-    .replace(/<system_reminder>[\s\S]*?<\/system_reminder>/gi, '')
-    .trim();
-  const query = /<user_query>([\s\S]*?)<\/user_query>/i.exec(result);
-  if (query?.[1] !== undefined) {
-    result = query[1].trim();
-  }
-  return result.replace(/\s+/g, ' ').trim();
-}
-
-function isFailed(value: Record<string, unknown>): boolean {
-  const status = firstString(value, 'status', 'state')?.toLocaleLowerCase();
-  return (
-    status === 'failed' ||
-    status === 'error' ||
-    status === 'aborted' ||
-    value['isFailure'] === true ||
-    value['isAborted'] === true
-  );
-}
-
-async function readRange(
-  filePath: string,
-  offset: number,
-  length: number
-): Promise<Buffer> {
-  if (length <= 0) {
-    return Buffer.alloc(0);
-  }
-  const handle = await open(filePath, 'r');
-  try {
+  private async readRange(
+    handle: FileHandle,
+    offset: number,
+    length: number
+  ): Promise<Buffer> {
     const buffer = Buffer.allocUnsafe(length);
     let total = 0;
     while (total < length) {
@@ -672,30 +455,12 @@ async function readRange(
         offset + total
       );
       if (result.bytesRead === 0) {
-        break;
+        throw new Error('File was truncated while being read.');
       }
       total += result.bytesRead;
     }
-    return buffer.subarray(0, total);
-  } finally {
-    await handle.close();
+    return buffer;
   }
-}
-
-function emptySummary(): TranscriptSummary {
-  return {
-    workspaceRoots: [],
-    hasContent: false,
-    planActivities: []
-  };
-}
-
-function cloneSummary(value: TranscriptSummary): TranscriptSummary {
-  return {
-    ...value,
-    workspaceRoots: [...value.workspaceRoots],
-    planActivities: value.planActivities.map(item => ({ ...item }))
-  };
 }
 
 function sessionKey(projectKey: string, nativeId: string): string {

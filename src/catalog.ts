@@ -5,18 +5,23 @@ import {
   type DiscoveryLimits,
   type PlanActivity,
   type PlanInfo,
-  type SessionInfo
+  type SessionInfo,
+  type WorkspaceInfo
 } from './model';
 import { bindPlans, PlanScanner } from './plans';
+import { SessionRelationships } from './sessionRelationships';
 import { readDesktopCatalog } from './sqliteCatalog';
 import { TranscriptCatalogReader } from './transcripts';
 import { contentHash, errorMessage, maximum, minimum } from './util';
 import { sameWorkspace } from './workspace';
+import { SessionWorkspaceInferrer } from './workspaceInference';
 
 export class CursorCatalogService {
   private readonly transcripts: TranscriptCatalogReader;
   private readonly plans: PlanScanner;
   private previousDesktop: SessionInfo[] = [];
+  private _workspaces: WorkspaceInfo[] = [];
+  private readonly _inferrer = new SessionWorkspaceInferrer();
   private previousTranscripts: SessionInfo[] = [];
   private previousPlans: PlanInfo[] = [];
 
@@ -33,27 +38,48 @@ export class CursorCatalogService {
 
   public async scan(
     writerInstanceId: string,
-    writerExtensionVersion: string
+    writerExtensionVersion: string,
+    signal?: AbortSignal,
+    onPreview?: (snapshot: CatalogSnapshot) => void
   ): Promise<CatalogSnapshot> {
+    signal?.throwIfAborted();
     const warnings: string[] = [];
+    const desktop: SessionInfo[] = [];
+    const transcripts: SessionInfo[] = [];
+    let nextPreview = 0;
+    const report = (source: SessionInfo[]) => onPreview && ((batch: SessionInfo[]) => {
+      signal?.throwIfAborted();
+      source.push(...batch);
+      if (Date.now() < nextPreview) {
+        return;
+      }
+      const sessions = this.project(desktop, transcripts, []);
+      onPreview({
+        schemaVersion: catalogSchemaVersion,
+        provisional: true,
+        writerInstanceId,
+        writerExtensionVersion,
+        generatedAt: Date.now(),
+        revision: `preview:${desktop.length}:${transcripts.length}`,
+        sessions,
+        plans: [],
+        warnings: []
+      });
+      nextPreview = Date.now() + 400;
+    });
     const [desktopResult, transcriptResult, planResult] =
       await Promise.allSettled([
-        readDesktopCatalog(this.paths, this.limits),
-        this.transcripts.scan(),
-        this.plans.scan()
+        readDesktopCatalog(this.paths, this.limits, signal, report(desktop)),
+        this.transcripts.scan(signal, report(transcripts)),
+        this.plans.scan(signal)
       ]);
+    signal?.throwIfAborted();
 
     if (desktopResult.status === 'fulfilled') {
-      if (
-        desktopResult.value.complete ||
-        this.previousDesktop.length === 0
-      ) {
-        this.previousDesktop = desktopResult.value.items;
-      } else {
-        warnings.push(
-          'Desktop catalog scan was incomplete; retaining the previous complete source snapshot.'
-        );
-      }
+      const { items, workspaces, complete } = desktopResult.value;
+      // An unsupported table must not freeze updates from unrelated databases.
+      this.previousDesktop = this.recover(items, this.previousDesktop, complete, s => s.catalogId);
+      this._workspaces = this.recover(workspaces, this._workspaces, complete, w => w.key);
       warnings.push(...desktopResult.value.warnings);
     } else {
       warnings.push(
@@ -64,16 +90,9 @@ export class CursorCatalogService {
     }
 
     if (transcriptResult.status === 'fulfilled') {
-      if (
-        transcriptResult.value.complete ||
-        this.previousTranscripts.length === 0
-      ) {
-        this.previousTranscripts = transcriptResult.value.items;
-      } else {
-        warnings.push(
-          'Transcript scan was incomplete; retaining the previous complete source snapshot.'
-        );
-      }
+      // The incremental reader recovers unreadable files individually. Do not
+      // discard successful appends just because another file exceeded a limit.
+      this.previousTranscripts = transcriptResult.value.items;
       warnings.push(...transcriptResult.value.warnings);
     } else {
       warnings.push(
@@ -84,16 +103,9 @@ export class CursorCatalogService {
     }
 
     if (planResult.status === 'fulfilled') {
-      if (
-        planResult.value.complete ||
-        this.previousPlans.length === 0
-      ) {
-        this.previousPlans = planResult.value.items;
-      } else {
-        warnings.push(
-          'Plan scan was incomplete; retaining the previous complete source snapshot.'
-        );
-      }
+      this.previousPlans = this.recover(
+        planResult.value.items, this.previousPlans, planResult.value.complete, plan => plan.catalogId
+      );
       warnings.push(...planResult.value.warnings);
     } else {
       warnings.push(
@@ -103,14 +115,7 @@ export class CursorCatalogService {
       );
     }
 
-    const sessions = linkSubagentParents(
-      mergeSessions(
-        this.previousDesktop,
-        this.previousTranscripts
-      )
-    ).filter(
-      session => session.hasContent || session.workspace.kind === 'normal'
-    );
+    const sessions = this.project(this.previousDesktop, this.previousTranscripts, warnings);
     const plans = bindPlans(this.previousPlans, sessions);
     const generatedAt = Date.now();
     const revision = contentHash(
@@ -130,6 +135,22 @@ export class CursorCatalogService {
       plans,
       warnings: warnings.slice(0, 200)
     };
+  }
+
+  private recover<T>(items: T[], previous: T[], complete: boolean, key: (item: T) => string): T[] {
+    if (complete || !previous.length) {
+      return items;
+    }
+    const seen = new Set(items.map(key));
+    return [...items, ...previous.filter(item => !seen.has(key(item)))];
+  }
+
+  private project(desktop: SessionInfo[], transcripts: SessionInfo[], warnings: string[]): SessionInfo[] {
+    const merged = mergeSessions(desktop, transcripts).filter(
+      session => session.hasContent || session.workspace.kind === 'normal'
+    );
+    const sessions = this._inferrer.infer(merged, this._workspaces);
+    return new SessionRelationships(sessions, warnings).reconcile();
   }
 }
 
@@ -182,38 +203,10 @@ export function mergeSessions(
 }
 
 export function linkSubagentParents(
-  sessions: readonly SessionInfo[]
+  sessions: readonly SessionInfo[],
+  warnings: string[] = []
 ): SessionInfo[] {
-  const linked = sessions.map(cloneSession);
-  const byNative = groupByNative(linked);
-
-  for (const parent of linked) {
-    const childIds = parent.metadata['cursor.childSessionIds']
-      ?.split(',')
-      .map(item => item.trim())
-      .filter(Boolean);
-    for (const childId of childIds ?? []) {
-      const candidates =
-        byNative.get(childId.toLocaleUpperCase()) ?? [];
-      const workspaceMatches = candidates.filter(
-        candidate =>
-          candidate.catalogId !== parent.catalogId &&
-          sameWorkspace(candidate.workspace, parent.workspace)
-      );
-      const child =
-        workspaceMatches.length === 1
-          ? workspaceMatches[0]
-          : candidates.length === 1
-            ? candidates[0]
-            : undefined;
-      if (child !== undefined && child.catalogId !== parent.catalogId) {
-        child.sessionKind = 'subagent';
-        child.parentSessionId = parent.catalogId;
-      }
-    }
-  }
-
-  return linked;
+  return new SessionRelationships(sessions.map(cloneSession), warnings).reconcile();
 }
 
 function mergePair(
@@ -222,6 +215,14 @@ function mergePair(
 ): SessionInfo {
   const desktopTitleIsIdentity =
     desktopOrCurrent.title === desktopOrCurrent.nativeId;
+  const desktopFallback = desktopOrCurrent.metadata['cursor.timestampProvenance'];
+  const transcriptFallback = transcript.metadata['cursor.timestampProvenance'];
+  // A database write by another session is not evidence of recent activity.
+  const observed = maximum(
+    desktopFallback ? undefined : desktopOrCurrent.lastActivity,
+    transcriptFallback ? undefined : transcript.lastActivity
+  );
+  const latest = observed ?? transcript.lastActivity ?? desktopOrCurrent.lastActivity;
   return {
     ...desktopOrCurrent,
     catalogId: desktopOrCurrent.catalogId,
@@ -230,17 +231,14 @@ function mergePair(
         ? transcript.title
         : desktopOrCurrent.title,
     workspace:
-      desktopOrCurrent.workspace.kind === 'normal'
+      desktopOrCurrent.workspace.kind !== 'unknown'
         ? desktopOrCurrent.workspace
         : transcript.workspace,
     startedAt: minimum(
       desktopOrCurrent.startedAt,
       transcript.startedAt
     ),
-    lastActivity: maximum(
-      desktopOrCurrent.lastActivity,
-      transcript.lastActivity
-    ),
+    lastActivity: latest,
     transcriptPaths: uniquePaths([
       ...desktopOrCurrent.transcriptPaths,
       ...transcript.transcriptPaths
@@ -248,8 +246,8 @@ function mergePair(
     selectedInStore:
       desktopOrCurrent.selectedInStore || transcript.selectedInStore,
     hasContent: desktopOrCurrent.hasContent || transcript.hasContent,
-    model: desktopOrCurrent.model ?? transcript.model,
-    mode: desktopOrCurrent.mode ?? transcript.mode,
+    model: transcript.model ?? desktopOrCurrent.model,
+    mode: transcript.mode ?? desktopOrCurrent.mode,
     planActivities: deduplicateActivities([
       ...desktopOrCurrent.planActivities,
       ...transcript.planActivities
@@ -257,6 +255,8 @@ function mergePair(
     metadata: {
       ...transcript.metadata,
       ...desktopOrCurrent.metadata,
+      'cursor.timestampProvenance': observed !== undefined ? undefined :
+        transcript.lastActivity !== undefined ? transcriptFallback : desktopFallback,
       'cursor.mergedSources': 'desktop-sqlite,agent-transcript'
     }
   };

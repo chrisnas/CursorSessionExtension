@@ -120,7 +120,7 @@ export function renderSessionDetails(
         ? session.subagentType === undefined
           ? 'Subagent'
           : `Subagent (${session.subagentType})`
-        : 'Main session'
+        : session.subagentType?.toLowerCase() === 'side-chat' ? 'Side chat' : 'Main session'
     ),
     detail('Session ID', session.nativeId),
     detail('Lifecycle', status.lifecycle),
@@ -141,6 +141,15 @@ export function renderSessionDetails(
   if (session.workspace.roots.length > 0) {
     lines.push(detail('Workspace', session.workspace.roots.join(', ')));
   }
+  if (session.workspaceInference) {
+    lines.push(
+      detail('Inferred workspace (display only)', session.workspaceInference.workspace.roots.join(', ')),
+      detail('Workspace evidence', session.workspaceInference.evidence.join(', '))
+    );
+  }
+  if (session.metadata['cursor.isArchived'] !== undefined) {
+    lines.push(detail('Archived', session.metadata['cursor.isArchived'] === 'true' ? 'Yes' : 'No'));
+  }
   if (session.startedAt !== undefined) {
     lines.push(detail('Created', formatTimestamp(session.startedAt)));
   }
@@ -148,6 +157,11 @@ export function renderSessionDetails(
     lines.push(
       detail('Last activity', formatTimestamp(session.lastActivity))
     );
+    const origin = session.metadata['cursor.timestampProvenance'];
+    if (origin) {
+      lines.push(detail('Last activity estimate', origin === 'database-mtime'
+        ? 'Database modification time' : 'Transcript modification time'));
+    }
   }
   lines.push(
     detail(

@@ -34,11 +34,49 @@ describe('workspace normalization', () => {
 
   it('decodes file URIs and leading drive slashes', () => {
     expect(normalizeRoot('file:///C:/dev/repo')).toBe(
-      path.resolve(String.raw`C:\dev\repo`)
+      String.raw`C:\dev\repo`
     );
     expect(normalizeRoot('/C:/dev/repo')).toBe(
-      path.resolve(String.raw`C:\dev\repo`)
+      String.raw`C:\dev\repo`
     );
+  });
+
+  it('does not absolutize relative or non-file workspace values', () => {
+    for (const value of [
+      '.', '../src', 'repo', 'C:repo', '\\repo', 'file:repo', 'vscode-remote://host/repo'
+    ]) {
+      expect(normalizeRoot(value)).toBeUndefined();
+    }
+    const workspace = workspaceFromRoots([
+      'relative', 'C:/dev/../repo', 'file:///C:/repo/', String.raw`\\server\share\folder`
+    ]);
+    expect(workspace.roots).toHaveLength(2);
+    expect(workspace.roots).toContain(String.raw`C:\repo`);
+    expect(workspace.roots).toContain(String.raw`\\server\share\folder`);
+  });
+
+  it('reads snake-case fields, nested URIs and labeled message text', () => {
+    const roots = extractWorkspaceRoots({
+      workspace_identifier: { uri: { fs_path: 'C:/first' } },
+      metadata: {
+        workspace_root: 'C:/second',
+        workspace_path: 'C:/third',
+        working_directory: 'C:/fourth',
+        project_path: 'C:/fifth'
+      },
+      message: {
+        content: [
+          { text: '<user_info>\r\nWorkspace Path: "C:/six with spaces"\r\n</user_info>' },
+          { text: 'workspace path: C:/seven</user_info>' },
+          { text: 'Read C:/not-a-root' },
+          { type: 'tool_use', input: { cwd: 'C:/tool' } }
+        ]
+      }
+    });
+    expect(roots).toEqual([
+      'C:/first', 'C:/second', 'C:/third', 'C:/fourth',
+      'C:/fifth', 'C:/six with spaces', 'C:/seven'
+    ]);
   });
 
   it('extracts workspace roots from Cursor composer payloads', () => {

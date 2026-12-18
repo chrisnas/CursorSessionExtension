@@ -7,20 +7,21 @@ import {
   type WorkspaceInfo
 } from './model';
 import {
-  asArray,
-  asString,
   firstString,
   isRecord,
   uniqueCaseInsensitive
 } from './util';
 
 export function normalizeRoot(value: string): string | undefined {
-  let candidate = value.trim();
+  let candidate = value.trim().replace(/^"(.*)"$/, '$1');
   if (candidate.length === 0) {
     return undefined;
   }
 
   if (/^file:/i.test(candidate)) {
+    if (!/^file:(?:\/|[a-z]:[\\/])/i.test(candidate)) {
+      return undefined;
+    }
     try {
       candidate = fileURLToPath(candidate);
     } catch {
@@ -32,17 +33,19 @@ export function normalizeRoot(value: string): string | undefined {
     candidate = candidate.slice(1);
   }
 
-  if (/^[a-z]+:\/\//i.test(candidate)) {
+  // Never resolve a transcript path against the extension host's cwd or
+  // current drive. Windows drive and UNC roots can also appear on other hosts.
+  const windows = /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i.test(candidate);
+  const paths = windows ? path.win32 : path.posix;
+  if (
+    /[\0\r\n]/.test(candidate) ||
+    (!windows && (process.platform === 'win32' || !paths.isAbsolute(candidate)))
+  ) {
     return undefined;
   }
 
-  try {
-    candidate = path.resolve(candidate);
-  } catch {
-    return undefined;
-  }
-
-  const root = path.parse(candidate).root;
+  candidate = paths.normalize(candidate);
+  const root = paths.parse(candidate).root;
   while (
     candidate.length > root.length &&
     (candidate.endsWith('\\') || candidate.endsWith('/'))
@@ -75,7 +78,7 @@ export function workspaceFromRoots(
     const only = normalized[0]!;
     return {
       key,
-      label: path.basename(only) || only,
+      label: path.win32.basename(only) || only,
       roots: normalized,
       kind: 'normal'
     };
@@ -84,7 +87,7 @@ export function workspaceFromRoots(
   return {
     key,
     label: `Multiroot: ${normalized
-      .map(item => path.basename(item) || item)
+      .map(item => path.win32.basename(item) || item)
       .join('; ')}`,
     roots: normalized,
     kind: 'normal'
@@ -100,90 +103,106 @@ export function sameWorkspace(
   }) === 0;
 }
 
-export function extractWorkspaceRoots(value: unknown): string[] {
-  const roots: string[] = [];
-  visitWorkspaceValue(value, roots, 0);
-  return uniqueCaseInsensitive(roots);
+export function extractWorkspaceRoots(value: unknown, explicitOnly = false): string[] {
+  return new WorkspaceRootReader(explicitOnly).read(value);
 }
 
-function visitWorkspaceValue(
-  value: unknown,
-  roots: string[],
-  depth: number
-): void {
-  if (depth > 8) {
-    return;
+class WorkspaceRootReader {
+  private readonly _roots: string[] = [];
+
+  public constructor(private readonly _explicitOnly: boolean) {}
+
+  public read(value: unknown): string[] {
+    this.visit(value, 0);
+    return uniqueCaseInsensitive(this._roots);
   }
 
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      visitWorkspaceValue(item, roots, depth + 1);
+  private add(value: string): void {
+    if (value.length <= 32_768 && normalizeRoot(value) !== undefined) {
+      this._roots.push(value);
     }
-    return;
   }
 
-  if (!isRecord(value)) {
-    return;
-  }
-
-  for (const name of [
-    'workspace_roots',
-    'workspaceRoots',
-    'roots',
-    'folders'
-  ]) {
-    const candidate = value[name];
-    for (const item of asArray(candidate)) {
-      if (typeof item === 'string') {
-        roots.push(item);
-      } else if (isRecord(item)) {
-        const folder = firstString(item, 'path', 'fsPath', 'uri');
-        if (folder !== undefined) {
-          roots.push(folder);
-        }
+  private folder(value: unknown): void {
+    if (typeof value === 'string') {
+      this.add(value);
+    } else if (isRecord(value)) {
+      const direct = firstString(value, 'fsPath', 'fs_path', 'path', 'external');
+      if (direct !== undefined) {
+        this.add(direct);
+      }
+      const uri = value['uri'];
+      const uriPath = isRecord(uri)
+        ? firstString(uri, 'fsPath', 'fs_path', 'path', 'external')
+        : uri;
+      if (typeof uriPath === 'string') {
+        this.add(uriPath);
       }
     }
   }
 
-  for (const name of [
-    'cwd',
-    'workingDirectory',
-    'workspaceRoot',
-    'workspacePath',
-    'projectPath'
-  ]) {
-    const candidate = asString(value[name]);
-    if (candidate !== undefined) {
-      roots.push(candidate);
+  private visit(value: unknown, depth: number): void {
+    if (depth > 12) {
+      return;
     }
-  }
-
-  const identifier = value['workspaceIdentifier'];
-  if (isRecord(identifier)) {
-    const direct = firstString(identifier, 'fsPath', 'path');
-    if (direct !== undefined) {
-      roots.push(direct);
-    }
-    const uri = identifier['uri'];
-    if (typeof uri === 'string') {
-      roots.push(uri);
-    } else if (isRecord(uri)) {
-      const uriPath = firstString(uri, 'fsPath', 'path', 'external');
-      if (uriPath !== undefined) {
-        roots.push(uriPath);
+    if (typeof value === 'string') {
+      if (this._explicitOnly) {
+        return;
       }
+      const label = /\bWorkspace(?:[ \t]+Path)?[ \t]*:[ \t]*["`]?([^<"`\r\n]+)/gi;
+      for (const match of value.matchAll(label)) {
+        this.add(match[1]!);
+      }
+      return;
     }
-  }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        this.visit(item, depth + 1);
+      }
+      return;
+    }
+    if (!isRecord(value)) {
+      return;
+    }
 
-  for (const [name, child] of Object.entries(value)) {
-    if (
-      name === 'message' ||
-      name === 'metadata' ||
-      name === 'context' ||
-      name === 'workspace' ||
-      name === 'workspaceIdentifier'
-    ) {
-      visitWorkspaceValue(child, roots, depth + 1);
+    // Restrict recursion to workspace and message containers. Tool inputs
+    // (including their cwd) are separate, weaker evidence for inference.
+    for (const [name, child] of Object.entries(value)) {
+      const normalized = name.replaceAll('_', '').toLowerCase();
+      if (this._explicitOnly && (normalized === 'cwd' || normalized === 'workingdirectory')) {
+        continue;
+      }
+      switch (normalized) {
+        case 'workspaceroots':
+        case 'roots':
+        case 'folders':
+        case 'cwd':
+        case 'workingdirectory':
+        case 'workspaceroot':
+        case 'workspacepath':
+        case 'projectpath':
+        case 'fspath':
+          for (const item of Array.isArray(child) ? child : [child]) {
+            this.folder(item);
+          }
+          break;
+        case 'workspace':
+        case 'workspaceidentifier':
+          this.folder(child);
+          this.visit(child, depth + 1);
+          break;
+        case 'message':
+        case 'metadata':
+        case 'context':
+        case 'content':
+        case 'blocks':
+        case 'text':
+        case 'value':
+        case 'prompt':
+        case 'userinfo':
+          this.visit(child, depth + 1);
+          break;
+      }
     }
   }
 }

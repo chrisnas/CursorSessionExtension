@@ -1,15 +1,15 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { opendir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { parseDocument } from 'yaml';
 import {
   type DiscoveryLimits,
   type PlanActivity,
-  type PlanActivityKind,
   type PlanInfo,
   type SessionInfo,
   type SourceResult,
   unknownWorkspace
 } from './model';
+import { pathKey, PlanEvidenceExtractor, PlanWorkspaceInferrer } from './planEvidence';
 import {
   asArray,
   asString,
@@ -130,20 +130,28 @@ export function parsePlanDocument(contents: string): ParsedPlanDocument {
 }
 
 export class PlanScanner {
-  private readonly cache = new Map<string, CachedPlan>();
+  private readonly _cache = new Map<string, CachedPlan>();
 
   public constructor(
-    private readonly plansRoot: string,
-    private readonly limits: DiscoveryLimits
+    private readonly _plansRoot: string,
+    private readonly _limits: DiscoveryLimits
   ) {}
 
-  public async scan(): Promise<SourceResult<PlanInfo>> {
+  public async scan(signal?: AbortSignal): Promise<SourceResult<PlanInfo>> {
+    signal?.throwIfAborted();
     const warnings: string[] = [];
     let complete = true;
-    let entries;
+    const paths: string[] = [];
     try {
-      entries = await readdir(this.plansRoot, { withFileTypes: true });
+      const directory = await opendir(this._plansRoot);
+      for await (const entry of directory) {
+        signal?.throwIfAborted();
+        if (entry.isFile() && entry.name.toLowerCase().endsWith('.plan.md')) {
+          paths.push(path.join(this._plansRoot, entry.name));
+        }
+      }
     } catch (error) {
+      signal?.throwIfAborted();
       if (isMissingPath(error)) {
         return { items: [], warnings, complete: true };
       }
@@ -154,38 +162,34 @@ export class PlanScanner {
       };
     }
 
-    let paths = entries
-      .filter(
-        entry =>
-          entry.isFile() &&
-          entry.name.toLocaleLowerCase().endsWith('.plan.md')
-      )
-      .map(entry => path.join(this.plansRoot, entry.name))
-      .sort((left, right) =>
-        left.localeCompare(right, undefined, { sensitivity: 'base' })
-      );
-    const maximumFiles = Math.min(this.limits.maxSqliteRows, 10_000);
+    signal?.throwIfAborted();
+    paths.sort((left, right) =>
+      left.localeCompare(right, undefined, { sensitivity: 'base' })
+    );
+    const maximumFiles = Math.min(this._limits.maxSqliteRows, 10_000);
     if (paths.length > maximumFiles) {
       warnings.push(
         `Plan discovery stopped at ${maximumFiles} files.`
       );
-      paths = paths.slice(0, maximumFiles);
+      paths.length = maximumFiles;
       complete = false;
     }
 
     const seen = new Set(paths.map(item => pathKey(item)));
-    for (const key of [...this.cache.keys()]) {
+    for (const key of this._cache.keys()) {
       if (!seen.has(key)) {
-        this.cache.delete(key);
+        this._cache.delete(key);
       }
     }
 
     const plans: PlanInfo[] = [];
     for (const planPath of paths) {
+      signal?.throwIfAborted();
       try {
         const info = await stat(planPath);
+        signal?.throwIfAborted();
         const key = pathKey(planPath);
-        const cached = this.cache.get(key);
+        const cached = this._cache.get(key);
         if (
           cached !== undefined &&
           cached.size === info.size &&
@@ -194,9 +198,9 @@ export class PlanScanner {
           plans.push(cached.plan);
           continue;
         }
-        if (info.size > this.limits.maxValueBytes) {
+        if (info.size > this._limits.maxValueBytes) {
           warnings.push(
-            `Plan '${planPath}' exceeds ${this.limits.maxValueBytes} bytes and was skipped.`
+            `Plan '${planPath}' exceeds ${this._limits.maxValueBytes} bytes and was skipped.`
           );
           if (cached !== undefined) {
             plans.push(cached.plan);
@@ -205,7 +209,8 @@ export class PlanScanner {
           continue;
         }
 
-        const markdown = await readFile(planPath, 'utf8');
+        const markdown = await readFile(planPath, { encoding: 'utf8', signal });
+        signal?.throwIfAborted();
         const document = parsePlanDocument(markdown);
         warnings.push(
           ...document.warnings.map(item => `${path.basename(planPath)}: ${item}`)
@@ -227,17 +232,18 @@ export class PlanScanner {
           bindingEvidence: 'unavailable',
           bindingReason: 'unbound'
         };
-        this.cache.set(key, {
+        this._cache.set(key, {
           size: info.size,
           mtimeMs: info.mtimeMs,
           plan
         });
         plans.push(plan);
       } catch (error) {
+        signal?.throwIfAborted();
         warnings.push(
           `Could not read Cursor plan '${planPath}': ${errorMessage(error)}`
         );
-        const cached = this.cache.get(pathKey(planPath));
+        const cached = this._cache.get(pathKey(planPath));
         if (cached !== undefined) {
           plans.push(cached.plan);
         }
@@ -247,6 +253,26 @@ export class PlanScanner {
 
     return { items: plans, warnings, complete };
   }
+}
+
+const evidenceExtractor = new PlanEvidenceExtractor();
+
+export function planReferencesFromPrompt(
+  nativeSessionId: string,
+  sourcePath: string,
+  text: string,
+  timestamp: number | undefined
+): PlanActivity[] {
+  return evidenceExtractor.references(text).map(planPath => ({
+    id: activityId(nativeSessionId, sourcePath, 'prompt', timestamp, planPath),
+    kind: 'referenced',
+    nativeSessionId,
+    sourcePath,
+    timestamp,
+    planPath,
+    successful: true,
+    supportsWorkspaceInference: true
+  }));
 }
 
 export function planActivitiesFromTool(
@@ -292,7 +318,7 @@ export function planActivitiesFromTool(
           timestamp,
           key
         ),
-        kind: 'created',
+        kind: normalizedTool === 'createplan' ? 'created' : 'updated',
         nativeSessionId,
         sourcePath,
         timestamp,
@@ -303,15 +329,8 @@ export function planActivitiesFromTool(
     ];
   }
 
-  const paths = findPlanPaths(input);
-  if (paths.length === 0) {
-    return [];
-  }
-
-  const kind: PlanActivityKind = isWriteTool(normalizedTool)
-    ? 'updated'
-    : 'referenced';
-  return paths.map(planPath => ({
+  const paths = evidenceExtractor.toolPaths(normalizedTool, input);
+  return paths.map(({ planPath, kind }) => ({
     id: activityId(
       nativeSessionId,
       sourcePath,
@@ -325,8 +344,7 @@ export function planActivitiesFromTool(
     timestamp,
     planPath,
     successful,
-    structuredKey: undefined,
-    markdown: undefined
+    supportsWorkspaceInference: false
   }));
 }
 
@@ -335,6 +353,9 @@ export function planLastModifiedAt(
   sessions: readonly SessionInfo[] = []
 ): number {
   let latest = plan.modifiedAt ?? 0;
+  if (plan.activityModifiedAt !== undefined) {
+    return Math.max(latest, plan.activityModifiedAt);
+  }
   const normalizedPlanPath = pathKey(plan.path);
   for (const session of sessions) {
     for (const activity of session.planActivities) {
@@ -373,176 +394,110 @@ export function comparePlansByRecency(
   );
 }
 
+class PlanMatches {
+  public readonly owners = new Set<SessionInfo>();
+  public readonly references = new Set<SessionInfo>();
+  public latest = 0;
+
+  public add(session: SessionInfo, activity: PlanActivity): void {
+    if (activity.kind !== 'referenced') {
+      this.owners.add(session);
+      this.latest = Math.max(this.latest, activity.timestamp ?? 0);
+    } else if (activity.supportsWorkspaceInference) {
+      this.references.add(session);
+    }
+  }
+}
+
 export function bindPlans(
   plans: readonly PlanInfo[],
   sessions: readonly SessionInfo[]
 ): PlanInfo[] {
-  const sessionsById = new Map(
-    sessions.map(session => [session.catalogId, session])
-  );
+  const inferrer = new PlanWorkspaceInferrer(sessions);
+  const plansByPath = new Map<string, number>();
   const plansByStructuredKey = new Map<string, number>();
   for (const plan of plans) {
-    if (plan.structuredKey !== undefined) {
+    const key = pathKey(plan.path);
+    plansByPath.set(key, (plansByPath.get(key) ?? 0) + 1);
+    if (plan.structuredKey) {
       plansByStructuredKey.set(
         plan.structuredKey,
         (plansByStructuredKey.get(plan.structuredKey) ?? 0) + 1
       );
     }
   }
+  // Index once instead of rescanning every session for every plan and sort
+  // comparison. This work runs on the extension host after the worker returns.
+  const byPath = new Map<string, PlanMatches>();
+  const byContent = new Map<string, PlanMatches>();
+  for (const session of sessions) {
+    for (const activity of session.planActivities) {
+      if (!activity.successful || (activity.kind === 'referenced' && !activity.supportsWorkspaceInference)) {
+        continue;
+      }
+      const key = activity.planPath ? pathKey(activity.planPath) : undefined;
+      if (key && plansByPath.has(key)) {
+        const matches = byPath.get(key) ?? new PlanMatches();
+        matches.add(session, activity);
+        byPath.set(key, matches);
+      }
+      if (activity.structuredKey && plansByStructuredKey.has(activity.structuredKey)) {
+        const matches = byContent.get(activity.structuredKey) ?? new PlanMatches();
+        matches.add(session, activity);
+        byContent.set(activity.structuredKey, matches);
+      }
+    }
+  }
   const result: PlanInfo[] = [];
 
   for (const plan of plans) {
-    const explicit = new Set<string>();
-    const structured = new Set<string>();
-    let duplicateStructuredOwnership = false;
-    for (const session of sessions) {
-      for (const activity of session.planActivities) {
-        if (
-          !activity.successful ||
-          activity.kind === 'referenced'
-        ) {
-          continue;
-        }
-        if (
-          activity.planPath !== undefined &&
-          pathKey(activity.planPath) === pathKey(plan.path)
-        ) {
-          explicit.add(session.catalogId);
-        }
-        if (
-          plan.structuredKey !== undefined &&
-          activity.structuredKey === plan.structuredKey
-        ) {
-          if (plansByStructuredKey.get(plan.structuredKey) === 1) {
-            structured.add(session.catalogId);
-          } else {
-            duplicateStructuredOwnership = true;
-          }
-        }
+    const key = pathKey(plan.path);
+    const uniquePath = plansByPath.get(key) === 1;
+    const pathMatch = byPath.get(key);
+    const contentMatch = plan.structuredKey ? byContent.get(plan.structuredKey) : undefined;
+    const uniqueContent = !!plan.structuredKey && plansByStructuredKey.get(plan.structuredKey) === 1;
+    const explicit = uniquePath && !!pathMatch?.owners.size;
+    const duplicateMatch = (!uniquePath && !!pathMatch?.owners.size) ||
+      (!uniqueContent && !!contentMatch?.owners.size);
+    const activityModifiedAt = Math.max(
+      uniquePath ? pathMatch?.latest ?? 0 : 0,
+      uniqueContent ? contentMatch?.latest ?? 0 : 0
+    );
+    const candidates = new Map<string, SessionInfo>();
+    for (const match of [uniquePath ? pathMatch : undefined, uniqueContent ? contentMatch : undefined]) {
+      for (const session of match?.owners ?? []) {
+        candidates.set(session.catalogId, session);
       }
     }
 
-    const candidates =
-      explicit.size > 0
-        ? explicit
-        : structured;
-    if (
-      candidates.size > 1 ||
-      (explicit.size === 0 && duplicateStructuredOwnership)
-    ) {
+    // Explicit edits strengthen a matching creator, but never override a
+    // different creator. A non-unique locator cannot supply a candidate.
+    if (candidates.size !== 1) {
       result.push({
         ...plan,
-        workspace: unknownWorkspace,
+        activityModifiedAt,
+        workspaceInference: inferrer.infer(plan, uniquePath ? pathMatch?.references ?? [] : []),
         boundSessionId: undefined,
-        bindingReason: 'ambiguous',
+        bindingReason: candidates.size > 1 || duplicateMatch ? 'ambiguous' : 'unbound',
         bindingEvidence: 'unavailable'
       });
       continue;
     }
 
-    const sessionId = [...candidates][0];
-    const session =
-      sessionId === undefined ? undefined : sessionsById.get(sessionId);
-    if (session === undefined) {
-      result.push({
-        ...plan,
-        workspace: inferWorkspaceFromPath(plan.path, sessions),
-        boundSessionId: undefined,
-        bindingReason: 'unbound',
-        bindingEvidence: 'unavailable'
-      });
-      continue;
-    }
-
+    const session = [...candidates.values()][0]!;
     result.push({
       ...plan,
+      activityModifiedAt,
       workspace: session.workspace,
+      workspaceInference: session.workspaceInference,
       boundSessionId: session.catalogId,
-      bindingReason:
-        explicit.size === 1 ? 'explicit-path' : 'structured-content',
-      bindingEvidence: explicit.size === 1 ? 'observed' : 'corroborated'
+      bindingReason: explicit ? 'explicit-path' : 'structured-content',
+      bindingEvidence: explicit ? 'observed' : 'corroborated'
     });
   }
 
   return result.sort((left, right) =>
     comparePlansByRecency(left, right, sessions)
-  );
-}
-
-function inferWorkspaceFromPath(
-  planPath: string,
-  sessions: readonly SessionInfo[]
-) {
-  const normalizedPlan = pathKey(planPath);
-  const matches = sessions
-    .map(session => session.workspace)
-    .filter(workspace =>
-      workspace.roots.some(root => {
-        const normalizedRoot = pathKey(root);
-        return (
-          normalizedPlan === normalizedRoot ||
-          normalizedPlan.startsWith(`${normalizedRoot}\\`) ||
-          normalizedPlan.startsWith(`${normalizedRoot}/`)
-        );
-      })
-    );
-  const distinct = new Map(matches.map(item => [item.key, item]));
-  return distinct.size === 1 ? [...distinct.values()][0]! : unknownWorkspace;
-}
-
-function findPlanPaths(value: unknown): string[] {
-  const paths = new Map<string, string>();
-  visit(value, 0, candidate => {
-    for (const match of candidate.matchAll(
-      /(?:[A-Za-z]:\\|\/)[^"'`\r\n]*?\.plan\.md/gi
-    )) {
-      const planPath = match[0].trim();
-      paths.set(pathKey(planPath), planPath);
-    }
-    if (/\.plan\.md$/i.test(candidate.trim())) {
-      const planPath = candidate.trim();
-      paths.set(pathKey(planPath), planPath);
-    }
-  });
-  return [...paths.values()];
-}
-
-function visit(
-  value: unknown,
-  depth: number,
-  onString: (value: string) => void
-): void {
-  if (depth > 8) {
-    return;
-  }
-  if (typeof value === 'string') {
-    onString(value);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      visit(item, depth + 1, onString);
-    }
-    return;
-  }
-  if (isRecord(value)) {
-    for (const child of Object.values(value)) {
-      visit(child, depth + 1, onString);
-    }
-  }
-}
-
-function isWriteTool(toolName: string): boolean {
-  return (
-    toolName === 'write' ||
-    toolName.startsWith('writefile') ||
-    toolName === 'applypatch' ||
-    toolName === 'strreplace' ||
-    toolName === 'searchreplace' ||
-    toolName === 'edit' ||
-    toolName.startsWith('editfile') ||
-    toolName === 'delete' ||
-    toolName.startsWith('deletefile')
   );
 }
 
@@ -572,17 +527,6 @@ function activityId(
 function safeId(value: string): string {
   const safe = value.replace(/[^A-Za-z0-9_-]/g, '_');
   return safe.length > 0 ? safe : contentHash(value).slice(0, 16);
-}
-
-function pathKey(value: string): string {
-  try {
-    return path
-      .resolve(value)
-      .replace(/[\\/]+$/, '')
-      .toLocaleUpperCase();
-  } catch {
-    return value.toLocaleUpperCase();
-  }
 }
 
 export function timestampFromPlanInput(value: unknown): number | undefined {
